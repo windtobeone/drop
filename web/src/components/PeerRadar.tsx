@@ -63,6 +63,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
   const radarSectionRef = useRef<HTMLElement | null>(null);
   const peerCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const suppressNextClickRef = useRef(false);
+  const cleanupMarqueeRef = useRef<(() => void) | null>(null);
 
   const [dragTargetId, setDragTargetId] = useState<string | null>(null);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
@@ -80,6 +81,14 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
   selectedIdsRef.current = selectedPeerIds;
   const onSetSelectedRef = useRef(onSetSelectedPeerIds);
   onSetSelectedRef.current = onSetSelectedPeerIds;
+
+  // Clean up any active global marquee listeners on unmount.
+  useEffect(() => {
+    return () => {
+      cleanupMarqueeRef.current?.();
+      cleanupMarqueeRef.current = null;
+    };
+  }, []);
 
   // Auto-exit multi-select mode when room drops to <= 1 other peer
   useEffect(() => {
@@ -140,13 +149,37 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
     const section = radarSectionRef.current;
     if (!section) return;
 
+    // Tear down any previous marquee listeners before starting a new drag.
+    cleanupMarqueeRef.current?.();
+
     const startClientX = e.clientX;
     const startClientY = e.clientY;
     const additive = e.shiftKey || e.ctrlKey || e.metaKey;
     const baseSelection = additive ? [...selectedIdsRef.current] : [];
     let isDraggingMarquee = false;
 
+    const finishMarquee = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', finishMarquee);
+      window.removeEventListener('blur', finishMarquee);
+      cleanupMarqueeRef.current = null;
+      if (isDraggingMarquee) {
+        isDraggingMarquee = false;
+        setMarqueeBox(null);
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 80);
+      }
+    };
+
     const handleMouseMove = (moveEvent: MouseEvent) => {
+      // Abort stuck drag if primary mouse button was released outside the window.
+      if ((moveEvent.buttons & 1) === 0) {
+        finishMarquee();
+        return;
+      }
+
       const dx = moveEvent.clientX - startClientX;
       const dy = moveEvent.clientY - startClientY;
 
@@ -189,20 +222,10 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
       onSetSelectedRef.current(Array.from(hits));
     };
 
-    const handleMouseUp = () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-      if (isDraggingMarquee) {
-        setMarqueeBox(null);
-        suppressNextClickRef.current = true;
-        window.setTimeout(() => {
-          suppressNextClickRef.current = false;
-        }, 80);
-      }
-    };
-
+    cleanupMarqueeRef.current = finishMarquee;
     window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('mouseup', finishMarquee);
+    window.addEventListener('blur', finishMarquee);
   };
 
   const isSelectionActive = multiSelectMode || selectedPeers.length > 0;

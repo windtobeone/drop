@@ -888,3 +888,123 @@ func TestSecurityP0OriginAndPipeImpersonationBlocked(t *testing.T) {
 	_ = emptyCancelResp.Body.Close()
 }
 
+func TestSecurityP1P2HeadersMultiRangeRateLimitAndLAN(t *testing.T) {
+	cfg := newTestConfig(t)
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Seed a synthetic embedded asset to test ETag, 304, and 404 boundaries cleanly.
+	srv.assets["index.html"] = embeddedAsset{data: []byte("<html>ok</html>"), contentType: "text/html; charset=utf-8", etag: `"idx-etag"`}
+	srv.assets["assets/app.js"] = embeddedAsset{data: []byte("console.log(1)"), contentType: "text/javascript; charset=utf-8", etag: `"js-etag"`}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	httpClient := ts.Client()
+
+	// 1. Security headers + ETag + 304 Not Modified on / and /assets/*
+	rootResp, err := httpClient.Get(ts.URL + "/")
+	if err != nil || rootResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: err=%v resp=%v", err, rootResp)
+	}
+	_ = rootResp.Body.Close()
+	if rootResp.Header.Get("X-Frame-Options") != "DENY" || rootResp.Header.Get("Content-Security-Policy") == "" {
+		t.Fatalf("missing security headers: XFO=%q CSP=%q", rootResp.Header.Get("X-Frame-Options"), rootResp.Header.Get("Content-Security-Policy"))
+	}
+	if rootResp.Header.Get("ETag") != `"idx-etag"` {
+		t.Fatalf("missing root ETag: %q", rootResp.Header.Get("ETag"))
+	}
+
+	condReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/assets/app.js", nil)
+	condReq.Header.Set("If-None-Match", `"js-etag"`)
+	condResp, err := httpClient.Do(condReq)
+	if err != nil || condResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified on matching ETag, got err=%v resp=%v", err, condResp)
+	}
+	_ = condResp.Body.Close()
+	if condResp.Header.Get("X-Frame-Options") != "DENY" || !strings.Contains(condResp.Header.Get("Cache-Control"), "immutable") {
+		t.Fatalf("304 response lost security/cache headers")
+	}
+
+	// 2. Dotfiles, missing /assets/*, /api, and sensitive extensions must return 404 (not 200 index.html)
+	for _, blocked := range []string{"/.env", "/.git/HEAD", "/.gitkeep", "/assets/missing.js", "/assets/app.js.map", "/api", "/stats.json"} {
+		r, err := httpClient.Get(ts.URL + blocked)
+		if err != nil {
+			t.Fatalf("GET %s error: %v", blocked, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", blocked, r.StatusCode)
+		}
+	}
+
+	// 3. Burn-after-reading (maxDownloads=1) cannot be bypassed via multi-range request (B-P1-3)
+	payload := []byte("burn-after-reading-must-not-be-bypassed-by-multirange")
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/files?room=lobby&fileName=secret.bin&maxDownloads=1", bytes.NewReader(payload))
+	upReq.Header.Set("Content-Type", "application/octet-stream")
+	upResp, err := httpClient.Do(upReq)
+	if err != nil || upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload failed: err=%v resp=%v", err, upResp)
+	}
+	var upItem struct {
+		DownloadURL string `json:"downloadUrl"`
+	}
+	_ = json.NewDecoder(upResp.Body).Decode(&upItem)
+	_ = upResp.Body.Close()
+
+	mrReq, _ := http.NewRequest(http.MethodGet, ts.URL+upItem.DownloadURL, nil)
+	mrReq.Header.Set("Range", "bytes=0-0, 1-52")
+	mrResp, err := httpClient.Do(mrReq)
+	if err != nil || mrResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 full response stripping multi-range on burn item, got err=%v resp=%v", err, mrResp)
+	}
+	got, _ := io.ReadAll(mrResp.Body)
+	_ = mrResp.Body.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("burn file bytes mismatch")
+	}
+	// Second download MUST now return 404 (burned!)
+	secondResp, _ := httpClient.Get(ts.URL + upItem.DownloadURL)
+	_ = secondResp.Body.Close()
+	if secondResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on second download of burned file, got %d", secondResp.StatusCode)
+	}
+
+	// 4. Oversized text >1 MiB returns 413 TEXT_TOO_LARGE (C-P2-2)
+	bigText := `{"room":"lobby","content":"` + strings.Repeat("x", (1<<20)+100) + `"}`
+	bigResp, err := postJSONWithPeer(httpClient, ts.URL+"/api/texts", "", strings.NewReader(bigText))
+	if err != nil || bigResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 TEXT_TOO_LARGE for >1MB text, got err=%v resp=%v", err, bigResp)
+	}
+	_ = bigResp.Body.Close()
+
+	// 5. Pickup code rate limiter returns 429 after burst exhaustion (B-P1-6)
+	hit429 := false
+	for i := 0; i < 30; i++ {
+		r, err := httpClient.Get(ts.URL + "/api/codes/ZZZZZZ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			hit429 = true
+			break
+		}
+	}
+	if !hit429 {
+		t.Fatalf("expected 429 rate limit on rapid /api/codes/* brute force")
+	}
+
+	// 6. DetectLANURLs hides internal host NICs when PublicURL or loopback bind is set (B-P2-3)
+	pubURLs := DetectLANURLs(":8080", false, "https://drop.example.com/")
+	if len(pubURLs) != 1 || pubURLs[0] != "https://drop.example.com" {
+		t.Fatalf("expected only configured PublicURL, got %v", pubURLs)
+	}
+	loURLs := DetectLANURLs("127.0.0.1:8090", false, "")
+	if len(loURLs) != 1 || loURLs[0] != "http://127.0.0.1:8090" {
+		t.Fatalf("expected only loopback URL on 127.0.0.1 bind, got %v", loURLs)
+	}
+}
+

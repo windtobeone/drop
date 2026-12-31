@@ -30,6 +30,16 @@ func DetectLANURLs(addr string, hasTLS bool, publicURL string) []string {
 
 	if publicURL != "" {
 		add(strings.TrimRight(publicURL, "/"))
+		// When DROP_PUBLIC_URL is explicitly configured (reverse proxy / NAT), avoid exposing internal host NIC IPs.
+		return urls
+	}
+
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		h := strings.ToLower(strings.TrimSpace(host))
+		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+			add(formatHostPortURL(scheme, h, port))
+			return urls
+		}
 	}
 
 	ifaces, err := net.Interfaces()

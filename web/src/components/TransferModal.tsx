@@ -64,6 +64,7 @@ interface TransferModalProps {
   deleteTarget: TempItem | null;
   deletingItem: boolean;
   isMobileDevice: boolean;
+  hasFloatingBatchBar: boolean;
   activeIncomingSessionIds: string[] | null;
   batchMode: 'zip' | 'sequential' | null;
   batchZip: BatchZipResult | null;
@@ -104,6 +105,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   deleteTarget,
   deletingItem,
   isMobileDevice,
+  hasFloatingBatchBar,
   activeIncomingSessionIds,
   batchMode,
   batchZip,
@@ -1013,7 +1015,13 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
       {/* Floating Progress Dock (Multi-stream Outgoing Pipes + Temp Uploads) */}
       {(outgoingPipes.length > 0 || uploadTasks.length > 0) && (
-        <div className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm max-h-[60vh] overflow-y-auto space-y-2.5 pr-0.5">
+        <div
+          className={`fixed right-4 z-40 w-[calc(100vw-2rem)] max-w-sm max-h-[60vh] overflow-y-auto space-y-2.5 pr-0.5 ${
+            hasFloatingBatchBar
+              ? 'bottom-[132px] sm:bottom-4'
+              : 'bottom-[max(1rem,env(safe-area-inset-bottom))]'
+          }`}
+        >
           {outgoingPipes.map((pipeTask) => (
             <div key={pipeTask.id} className="drop-floating-dock hig-glass p-4 animate-float-in">
               <div className="flex items-start justify-between gap-2">

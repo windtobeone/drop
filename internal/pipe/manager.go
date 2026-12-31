@@ -3,8 +3,10 @@ package pipe
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -140,8 +142,8 @@ func (m *Manager) CreateOffer(params CreateParams) (*CreatedOffer, error) {
 
 	now := time.Now().UTC()
 	id := "pipe_" + randomHex(8)
-	uploadToken := randomHex(16)
-	downloadToken := randomHex(16)
+	uploadToken := randomHex(32)
+	downloadToken := randomHex(32)
 
 	mimeType := strings.TrimSpace(params.MimeType)
 	if mimeType == "" {
@@ -304,7 +306,7 @@ func (m *Manager) PeekOffer(id, token string) (Offer, error) {
 
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	if token == "" || sess.downloadToken != token {
+	if token == "" || subtle.ConstantTimeCompare([]byte(sess.downloadToken), []byte(token)) != 1 {
 		return Offer{}, ErrForbidden
 	}
 	if sess.finalized || (sess.offer.Status != "waiting_accept" && sess.offer.Status != "waiting_upload") {
@@ -321,7 +323,7 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 	}
 
 	sess.mu.Lock()
-	if token == "" || sess.downloadToken != token {
+	if token == "" || subtle.ConstantTimeCompare([]byte(sess.downloadToken), []byte(token)) != 1 {
 		sess.mu.Unlock()
 		return ErrForbidden
 	}
@@ -486,7 +488,7 @@ func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Rea
 	}
 
 	sess.mu.Lock()
-	if token == "" || sess.uploadToken != token {
+	if token == "" || subtle.ConstantTimeCompare([]byte(sess.uploadToken), []byte(token)) != 1 {
 		sess.mu.Unlock()
 		return 0, ErrForbidden
 	}
@@ -664,7 +666,9 @@ func (m *Manager) removeSession(id string) {
 
 func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
 	return hex.EncodeToString(b)
 }
 

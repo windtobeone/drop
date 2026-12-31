@@ -109,25 +109,34 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	preferredPeerID := q.Get("peerId")
 	preferredPeerToken := q.Get("peerToken")
 
-	client, peers, regErr := s.hub.Register(conn, room, name, deviceType, r.UserAgent(), preferredPeerID, preferredPeerToken, clientIP)
+	client, _, regErr := s.hub.Register(
+		conn,
+		room,
+		name,
+		deviceType,
+		r.UserAgent(),
+		preferredPeerID,
+		preferredPeerToken,
+		clientIP,
+		func(self hub.PeerInfo, peerToken string, peers []hub.PeerInfo) any {
+			items := s.store.ListVisible(room, self.ID)
+			used, max := s.store.StorageUsage()
+			return map[string]any{
+				"self":      self,
+				"peerToken": peerToken,
+				"peers":     peers,
+				"items":     items,
+				"storage": map[string]int64{
+					"used": used,
+					"max":  max,
+				},
+			}
+		},
+	)
 	if regErr != nil {
 		_ = conn.Close()
 		return
 	}
-	self := client.Info()
-	items := s.store.ListVisible(room, self.ID)
-	used, max := s.store.StorageUsage()
-
-	s.hub.SendWelcome(client, map[string]any{
-		"self":      self,
-		"peerToken": client.PeerToken(),
-		"peers":     peers,
-		"items":     items,
-		"storage": map[string]int64{
-			"used": used,
-			"max":  max,
-		},
-	})
 	s.hub.StartClient(client)
 }
 

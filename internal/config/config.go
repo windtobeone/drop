@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -231,8 +232,11 @@ func ParseBytes(s string) (int64, error) {
 		if strings.HasSuffix(raw, u.suffix) {
 			numPart := strings.TrimSpace(strings.TrimSuffix(raw, u.suffix))
 			val, err := strconv.ParseFloat(numPart, 64)
-			if err != nil || val < 0 {
+			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
 				return 0, fmt.Errorf("invalid number %q", numPart)
+			}
+			if val > float64(math.MaxInt64)/float64(u.mult) {
+				return 0, fmt.Errorf("byte size %q overflows int64", s)
 			}
 			return int64(val * float64(u.mult)), nil
 		}

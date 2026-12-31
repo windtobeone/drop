@@ -29,6 +29,16 @@ export function formatCountdown(expiresAtISO: string, nowMs: number): string {
   return `${s}秒后过期`;
 }
 
+export function formatDurationLabel(seconds: number): string {
+  if (seconds >= 3600 && seconds % 3600 === 0) {
+    return `${seconds / 3600} 小时`;
+  }
+  if (seconds >= 60 && seconds % 60 === 0) {
+    return `${seconds / 60} 分钟`;
+  }
+  return `${seconds} 秒`;
+}
+
 export function detectLocalDeviceType(): DeviceType {
   const ua = navigator.userAgent.toLowerCase();
   if (/ipad|tablet/.test(ua)) return 'tablet';
@@ -38,15 +48,39 @@ export function detectLocalDeviceType(): DeviceType {
 
 export function generateRandomRoomCode(): string {
   const chars = '23456789abcdefghjkmnpqrstuvwxyz';
+  const bytes = new Uint8Array(6);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
   let out = '';
-  for (let i = 0; i < 6; i += 1) {
-    out += chars[Math.floor(Math.random() * chars.length)];
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += chars[bytes[i] % chars.length];
   }
   return out;
 }
 
+const TRAILING_URL_PUNCTUATION = /[.,;:!?)\]）】》」』”’。，；！？]+$/;
+
 export function extractFirstHttpUrl(text: string): string | null {
   const match = text.match(/https?:\/\/[^\s<>"'`]+/i);
-  return match ? match[0] : null;
+  if (!match) return null;
+  const candidate = match[0].replace(TRAILING_URL_PUNCTUATION, '');
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const host = parsed.hostname;
+    if (!host || host === '.' || (!host.includes('.') && host !== 'localhost' && !host.includes(':'))) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
-

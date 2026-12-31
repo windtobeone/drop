@@ -11,11 +11,12 @@ import {
   Type,
   UploadCloud,
 } from 'lucide-react';
-import { formatBytes } from '../lib/format';
+import { formatBytes, formatDurationLabel } from '../lib/format';
 
 interface DropComposerProps {
   maxFileSize: number;
   ttlSeconds: number;
+  maxTtlSeconds: number;
   maxDownloads: number;
   visibility: 'public' | 'code';
   onChangeTtl: (ttl: number) => void;
@@ -45,6 +46,7 @@ const CUSTOM_CODE_HINT = '留空将自动生成 6 位随机码；自定义支持
 export const DropComposer: React.FC<DropComposerProps> = ({
   maxFileSize,
   ttlSeconds,
+  maxTtlSeconds,
   maxDownloads,
   visibility,
   onChangeTtl,
@@ -150,6 +152,18 @@ export const DropComposer: React.FC<DropComposerProps> = ({
   };
 
   const isPrivateCode = visibility === 'code';
+  const effectiveMaxTtl = maxTtlSeconds > 0 ? maxTtlSeconds : 86400;
+  const ttlOptions = (() => {
+    const filtered = TTL_OPTIONS.filter((opt) => opt.value <= effectiveMaxTtl);
+    const hasCurrent = filtered.some((opt) => opt.value === ttlSeconds);
+    if (!hasCurrent && ttlSeconds > 0) {
+      filtered.push({ label: formatDurationLabel(ttlSeconds), value: ttlSeconds });
+      filtered.sort((a, b) => a.value - b.value);
+    }
+    return filtered.length > 0
+      ? filtered
+      : [{ label: formatDurationLabel(ttlSeconds || 1800), value: ttlSeconds || 1800 }];
+  })();
 
   return (
     <section className="hig-card">
@@ -407,7 +421,7 @@ export const DropComposer: React.FC<DropComposerProps> = ({
             className="hig-select w-28 hig-tabular-nums"
             data-size="sm"
           >
-            {TTL_OPTIONS.map((opt) => (
+            {ttlOptions.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>

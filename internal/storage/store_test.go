@@ -14,9 +14,13 @@ import (
 
 func TestStoreSaveDownloadBurnAndActiveProtection(t *testing.T) {
 	dir := t.TempDir()
-	// Plant a stale leftover file to verify cleanOnStart removes it.
-	leftover := filepath.Join(dir, "stale.tmp")
+	// Plant a Drop-owned stale file (must be removed) and an unrelated user file (must be preserved!).
+	leftover := filepath.Join(dir, "f_stale001.part")
+	unrelated := filepath.Join(dir, "keep-me.txt")
 	if err := os.WriteFile(leftover, []byte("old"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unrelated, []byte("user-data"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 
@@ -33,7 +37,10 @@ func TestStoreSaveDownloadBurnAndActiveProtection(t *testing.T) {
 		t.Fatalf("NewStore failed: %v", err)
 	}
 	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
-		t.Fatalf("expected leftover file to be removed on startup")
+		t.Fatalf("expected Drop-owned leftover file to be removed on startup")
+	}
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Fatalf("unrelated user file must NOT be deleted on startup: %v", err)
 	}
 
 	payload := []byte("hello burn after reading")
@@ -360,6 +367,38 @@ func TestStoreUpdatePeerNameSyncsSenderAndTargets(t *testing.T) {
 	gotTxt, err := store.GetByCode(txt.Code)
 	if err != nil || len(gotTxt.TargetPeerNames) != 2 || gotTxt.TargetPeerNames[0] != "张三" || gotTxt.TargetPeerNames[1] != "Carol" {
 		t.Fatalf("expected updated TargetPeerNames=[张三 Carol], got %+v err=%v", gotTxt, err)
+	}
+}
+
+func TestStoreConcurrentQuotaEnforcement(t *testing.T) {
+	dir := t.TempDir()
+	const maxStorage = 1024 * 1024 // 1 MiB
+	store, err := NewStore(dir, 512*1024, maxStorage, 30*time.Minute, 24*time.Hour, true, Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Launch 8 concurrent 400 KiB uploads (3.2 MiB total > 1 MiB cap); usedStorage must NEVER exceed maxStorage.
+	var wg sync.WaitGroup
+	payload := bytes.Repeat([]byte("A"), 400*1024)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _ = store.SaveFile(context.Background(), SaveFileParams{
+				Room:     "lobby",
+				FileName: "concurrent.bin",
+			}, bytes.NewReader(payload))
+		}(i)
+	}
+	wg.Wait()
+
+	used, max := store.StorageUsage()
+	if used > max {
+		t.Fatalf("concurrent uploads exceeded maxStorage: used=%d max=%d", used, max)
+	}
+	if store.inFlightBytes != 0 {
+		t.Fatalf("expected inFlightBytes=0 after uploads settle, got %d", store.inFlightBytes)
 	}
 }
 

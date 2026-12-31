@@ -133,7 +133,7 @@ flowchart TB
    - 上传入口通过流式 `MultipartReader` / 原始流 + `io.LimitReader` 严格限制单文件字节数，超限立即终止并返回 `413 Payload Too Large`，同时删除未完成临时文件；
    - 写入前先预检/动态扣减容量配额：若剩余空间不足，优先清理已过期文件；仍不足时，按 `createdAt` 从老到新自动淘汰未处于活跃下载中的旧暂存文件以腾出空间（并广播 `item_removed`）；若仍无法满足，返回 `507 Insufficient Storage`。
 4. **启动自动清场与活跃下载保护**：
-   - 服务启动时若 `CLEAN_ON_START=true`，清空 `DATA_DIR` 下遗留临时文件；
+   - 服务启动时若 `CLEAN_ON_START=true`，安全校验目标目录非 `/` / `.` 后，仅清理 `DATA_DIR` 下 Drop 自身产生的 `f_*` 与 `*.part` 遗留临时文件（不误删目录内其他无关文件）；
    - 每个暂存文件维护 `activeDownloads` 引用计数，任何清理动作若发现 `activeDownloads > 0`，仅标记 `deleted = true` 对外不可见，待最后一个下载连接结束后立即 `os.Remove`，避免中断正在进行的下载。
 
 ### 5.2 零落盘内存管道直通状态机（`PipeManager`）
@@ -372,11 +372,11 @@ stateDiagram-v2
    - 全局纯文本内存上限 `64 MiB` / `1,000` 条跨房间淘汰；Multipart 上传启用 `http.MaxBytesReader` 并限制非文件字段数（≤ 32 段 / 64 KiB）；
    - WebSocket 连接上限（全局 500、单 IP 32）与 `rename` 频率限制；直通管道会话上限（全局 256、单发件人等待 ≤ 32）；取件码查询/下载与冲突检测接口按 IP 令牌桶限流（防 4 位自定义码暴力枚举）；
    - 借助 `http.ResponseController` 对小 JSON 请求设置读超时、对上传与直通流设置按块刷新的空闲超时并在取消时立刻打断阻塞 I/O。
-3. **会话与直通令牌隔离 + 防跨站劫持**：
-   - 每个 WebSocket 连接签发独立 256-bit `peerToken`（通过 `X-Peer-Token` 鉴权私密列表、直通发起/取消/拒绝、发件身份声明与断线复用）；每个直通会话生成独立 256-bit 随机 `uploadToken` 与 `downloadToken`，分别仅下发给发送端和接收端；
-   - WebSocket 握手与状态变更 REST 请求强制 `Origin` 同源校验（支持 `DROP_PUBLIC_URL` 域名），JSON 写接口强制校验 `Content-Type: application/json`，阻断 CSWSH 与跨站伪造写请求。
-4. **纯文本防 XSS**：前端纯文本卡片全部按纯文本节点渲染，URL 自动提取仅允许 `http://` 与 `https://` 协议并附带 `rel="noopener noreferrer"`。
-5. **两阶段优雅关闭**：捕获 `SIGINT`/`SIGTERM` 后，第一阶段先断开活跃直通管道与 WebSocket 连接并取消基础上下文，第二阶段执行 `httpSrv.Shutdown` 等待在途 HTTP 请求收尾（超时强制 `Close`），第三阶段再清理临时存储，杜绝停机瞬间残留孤儿文件。
+4. **会话与直通令牌隔离 + 防跨站劫持**：
+   - 每个 WebSocket 连接在加入房间广播集合前先严格将 `welcome` 压入发送队列首帧，并签发独立 256-bit `peerToken`（通过 `X-Peer-Token` 鉴权私密列表、直通发起/取消/拒绝、发件身份声明与断线复用）；每个直通会话生成独立 256-bit 随机 `uploadToken` 与 `downloadToken`（常量时间比对），分别仅下发给发送端和接收端；
+   - WebSocket 握手与状态变更 REST 请求强制 `Origin` 同源校验（支持 `DROP_PUBLIC_URL` 域名），JSON 写接口强制校验 `Content-Type: application/json`，阻断 CSWSH 与跨站伪造写请求；当配置 `DROP_PUBLIC_URL` 或仅绑定回环地址时，`/api/info` 不暴露宿主机内部多网卡 IP。
+5. **纯文本防 XSS 与前端容错**：前端纯文本卡片全部按纯文本节点渲染，URL 自动提取剥离尾随标点且仅允许 `http://` 与 `https://` 协议并附带 `rel="noopener noreferrer"`；应用顶层接入 React `ErrorBoundary` 与安全 `localStorage`/`sessionStorage` 封装，保障隐私模式/配额满不白屏。
+6. **两阶段优雅关闭**：捕获 `SIGINT`/`SIGTERM` 后，第一阶段先断开活跃直通管道与 WebSocket 连接并取消基础上下文，第二阶段执行 `httpSrv.Shutdown` 等待在途 HTTP 请求收尾（超时强制 `Close`），第三阶段再清理临时存储，杜绝停机瞬间残留孤儿文件。
 
 ---
 

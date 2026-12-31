@@ -36,6 +36,15 @@ import { buildBatchZipFileName, buildZipBlob, type ZipInputEntry } from './lib/z
 import { DropWSClient, type WSState } from './lib/ws';
 import { copyTextSafe } from './lib/clipboard';
 import { detectLocalDeviceType } from './lib/format';
+import {
+  loadDeleteTokens,
+  safeGetLocal,
+  safeGetSession,
+  safeSetLocal,
+  safeSetSession,
+  saveDeleteTokens,
+  type StoredDeleteToken,
+} from './lib/storage';
 import { HeaderBar } from './components/HeaderBar';
 import { PeerRadar } from './components/PeerRadar';
 import { DropComposer } from './components/DropComposer';
@@ -57,28 +66,6 @@ const LS_VISIBILITY_KEY = 'drop.composerVisibility';
 const LS_DELETE_TOKENS_KEY = 'drop.deleteTokens';
 const SS_PEER_ID_KEY = 'drop.tabPeerId';
 const SS_PEER_TOKEN_KEY = 'drop.tabPeerToken';
-
-function loadDeleteTokens(): Record<string, string> {
-  try {
-    const raw = window.localStorage.getItem(LS_DELETE_TOKENS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, string>;
-    }
-  } catch {
-    // ignore corrupted storage
-  }
-  return {};
-}
-
-function saveDeleteTokens(map: Record<string, string>): void {
-  try {
-    window.localStorage.setItem(LS_DELETE_TOKENS_KEY, JSON.stringify(map));
-  } catch {
-    // ignore quota errors
-  }
-}
 
 async function runWithConcurrency<T>(
   items: T[],
@@ -105,7 +92,7 @@ function getInitialRoom(): string {
 }
 
 function getInitialDark(): boolean {
-  const saved = window.localStorage.getItem(LS_THEME_KEY);
+  const saved = safeGetLocal(LS_THEME_KEY);
   if (saved === 'dark') return true;
   if (saved === 'light') return false;
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
@@ -155,16 +142,18 @@ export default function App() {
   });
 
   const [transferMode, setTransferMode] = useState<TransferMode>(() => {
-    const saved = window.localStorage.getItem(LS_MODE_KEY);
+    const saved = safeGetLocal(LS_MODE_KEY);
     return saved === 'temp' ? 'temp' : 'pipe';
   });
   const [ttlSeconds, setTtlSeconds] = useState<number>(1800);
   const [maxDownloads, setMaxDownloads] = useState<number>(0);
   const [composerVisibility, setComposerVisibility] = useState<'public' | 'code'>(() => {
-    const saved = window.localStorage.getItem(LS_VISIBILITY_KEY);
+    const saved = safeGetLocal(LS_VISIBILITY_KEY);
     return saved === 'code' ? 'code' : 'public';
   });
-  const [ownedDeleteTokens, setOwnedDeleteTokens] = useState<Record<string, string>>(loadDeleteTokens);
+  const [ownedDeleteTokens, setOwnedDeleteTokens] = useState<Record<string, StoredDeleteToken>>(
+    () => loadDeleteTokens(LS_DELETE_TOKENS_KEY)
+  );
 
   const [incomingOffers, setIncomingOffers] = useState<ActivePipeTask[]>([]);
   const [activeIncomingSessionIds, setActiveIncomingSessionIds] = useState<string[] | null>(null);
@@ -269,14 +258,16 @@ export default function App() {
     const themeValue = dark ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', themeValue);
     document.documentElement.classList.toggle('dark', dark);
-    window.localStorage.setItem(LS_THEME_KEY, themeValue);
+    safeSetLocal(LS_THEME_KEY, themeValue);
   }, [dark]);
 
-  const rememberDeleteToken = useCallback((itemId: string, token?: string) => {
+  const rememberDeleteToken = useCallback((itemId: string, token?: string, expiresAtISO?: string) => {
     if (!token) return;
+    const parsedExp = expiresAtISO ? Date.parse(expiresAtISO) : NaN;
+    const expiresAt = Number.isFinite(parsedExp) ? parsedExp : Date.now() + 24 * 60 * 60 * 1000;
     setOwnedDeleteTokens((prev) => {
-      const next = { ...prev, [itemId]: token };
-      saveDeleteTokens(next);
+      const next = { ...prev, [itemId]: { token, expiresAt } };
+      saveDeleteTokens(LS_DELETE_TOKENS_KEY, next);
       return next;
     });
   }, []);
@@ -286,19 +277,19 @@ export default function App() {
       if (!(itemId in prev)) return prev;
       const next = { ...prev };
       delete next[itemId];
-      saveDeleteTokens(next);
+      saveDeleteTokens(LS_DELETE_TOKENS_KEY, next);
       return next;
     });
   }, []);
 
   const handleChangeVisibility = useCallback((v: 'public' | 'code') => {
     setComposerVisibility(v);
-    window.localStorage.setItem(LS_VISIBILITY_KEY, v);
+    safeSetLocal(LS_VISIBILITY_KEY, v);
   }, []);
 
   const handleChangeMode = useCallback((mode: TransferMode) => {
     setTransferMode(mode);
-    window.localStorage.setItem(LS_MODE_KEY, mode);
+    safeSetLocal(LS_MODE_KEY, mode);
   }, []);
 
   useEffect(() => {
@@ -440,9 +431,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const savedName = window.localStorage.getItem(LS_NAME_KEY) || '';
-    const savedPeerId = window.sessionStorage.getItem(SS_PEER_ID_KEY) || undefined;
-    const savedPeerToken = window.sessionStorage.getItem(SS_PEER_TOKEN_KEY) || undefined;
+    const savedName = safeGetLocal(LS_NAME_KEY) || '';
+    const savedPeerId = safeGetSession(SS_PEER_ID_KEY) || undefined;
+    const savedPeerToken = safeGetSession(SS_PEER_TOKEN_KEY) || undefined;
     const deviceType = detectLocalDeviceType();
 
     const client = new DropWSClient({
@@ -456,9 +447,9 @@ export default function App() {
         switch (type) {
           case 'welcome': {
             const p = rawPayload as WelcomePayload;
-            window.sessionStorage.setItem(SS_PEER_ID_KEY, p.self.id);
+            safeSetSession(SS_PEER_ID_KEY, p.self.id);
             if (p.peerToken) {
-              window.sessionStorage.setItem(SS_PEER_TOKEN_KEY, p.peerToken);
+              safeSetSession(SS_PEER_TOKEN_KEY, p.peerToken);
               setActivePeerToken(p.peerToken);
             }
             client.setPeerIdentity(p.self.id, p.peerToken);
@@ -709,7 +700,7 @@ export default function App() {
   }, [room, notify, startPipePush, forgetDeleteToken]);
 
   const handleRenameSelf = useCallback((name: string) => {
-    window.localStorage.setItem(LS_NAME_KEY, name);
+    safeSetLocal(LS_NAME_KEY, name);
     wsRef.current?.rename(name);
   }, []);
 
@@ -781,7 +772,7 @@ export default function App() {
           .then((item) => {
             activeTempUploadsRef.current.delete(taskId);
             setUploadTasks((prev) => prev.filter((t) => t.id !== taskId));
-            rememberDeleteToken(item.id, item.deleteToken);
+            rememberDeleteToken(item.id, item.deleteToken, item.expiresAt);
             if (currentRoomRef.current !== uploadRoom) return;
             const cleanItem: TempItem = { ...item, deleteToken: undefined };
             setItems((prev) =>
@@ -998,7 +989,7 @@ export default function App() {
           content,
           ttlSeconds,
         });
-        rememberDeleteToken(item.id, item.deleteToken);
+        rememberDeleteToken(item.id, item.deleteToken, item.expiresAt);
         if (currentRoomRef.current !== sendRoom) return;
         const cleanItem: TempItem = { ...item, deleteToken: undefined };
         setItems((prev) =>
@@ -1020,6 +1011,9 @@ export default function App() {
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1051,7 +1045,7 @@ export default function App() {
 
   const canDeleteItem = useCallback(
     (item: TempItem) =>
-      Boolean(ownedDeleteTokens[item.id] || (self?.id && item.senderId === self.id)),
+      Boolean(ownedDeleteTokens[item.id]?.token || (self?.id && item.senderId === self.id)),
     [ownedDeleteTokens, self?.id]
   );
 
@@ -1059,7 +1053,12 @@ export default function App() {
     async (item: TempItem) => {
       setDeletingItem(true);
       try {
-        await deleteTempItem(item.id, room, ownedDeleteTokens[item.id], selfRef.current?.id);
+        await deleteTempItem(
+          item.id,
+          room,
+          ownedDeleteTokens[item.id]?.token,
+          selfRef.current?.id
+        );
         setItems((prev) => prev.filter((x) => x.id !== item.id));
         forgetDeleteToken(item.id);
         setDeleteTarget(null);
@@ -1541,6 +1540,7 @@ export default function App() {
             <DropComposer
               maxFileSize={info?.maxFileSize ?? 5 * 1024 * 1024 * 1024}
               ttlSeconds={ttlSeconds}
+              maxTtlSeconds={info?.maxTtlSeconds ?? 86400}
               maxDownloads={maxDownloads}
               visibility={composerVisibility}
               onChangeTtl={setTtlSeconds}
@@ -1581,6 +1581,7 @@ export default function App() {
         deleteTarget={deleteTarget}
         deletingItem={deletingItem}
         isMobileDevice={(self?.deviceType || detectLocalDeviceType()) !== 'desktop'}
+        hasFloatingBatchBar={selectedPeerIds.length > 0}
         activeIncomingSessionIds={activeIncomingSessionIds}
         batchMode={batchMode}
         batchZip={batchZip}

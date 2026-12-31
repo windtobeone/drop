@@ -270,11 +270,12 @@ func (h *Hub) VerifyPeerToken(peerID, token string) bool {
 }
 
 // Register creates and attaches a new WebSocket client to a room.
-// preferredPeerID is reused ONLY when not currently active AND accompanied by
-// a valid matching preferredPeerToken from a recent disconnect (prevents identity hijack).
+// If buildWelcome is provided, the "welcome" frame is enqueued into client.send
+// BEFORE the client becomes visible to room broadcasts, guaranteeing "welcome" is frame #1.
 func (h *Hub) Register(
 	conn *websocket.Conn,
 	room, desiredName, deviceType, userAgent, preferredPeerID, preferredPeerToken, clientIP string,
+	buildWelcome func(self PeerInfo, peerToken string, peers []PeerInfo) any,
 ) (*Client, []PeerInfo, error) {
 	normRoom := NormalizeRoom(room)
 	dtype, dlabel := ParseDeviceFromUA(userAgent, deviceType)
@@ -346,21 +347,28 @@ func (h *Hub) Register(
 		info:      info,
 	}
 
+	peers := make([]PeerInfo, 0, len(roomMap)+1)
+	for _, c := range roomMap {
+		peers = append(peers, c.Info())
+	}
+	peers = append(peers, info)
+	sort.Slice(peers, func(i, j int) bool {
+		return peers[i].JoinedAt.Before(peers[j].JoinedAt)
+	})
+
+	// Enqueue welcome BEFORE registering in roomMap/h.peers so no broadcast can jump ahead of frame #1.
+	if buildWelcome != nil {
+		if raw, err := encodeEnvelope("welcome", buildWelcome(info, peerToken, peers)); err == nil {
+			client.send <- raw
+		}
+	}
+
 	roomMap[info.ID] = client
 	h.peers[info.ID] = client
 	if clientIP != "" {
 		h.ipCounts[clientIP]++
 	}
-
-	peers := make([]PeerInfo, 0, len(roomMap))
-	for _, c := range roomMap {
-		peers = append(peers, c.Info())
-	}
 	h.mu.Unlock()
-
-	sort.Slice(peers, func(i, j int) bool {
-		return peers[i].JoinedAt.Before(peers[j].JoinedAt)
-	})
 
 	h.BroadcastRoom(normRoom, "peer_joined", info, info.ID)
 	return client, peers, nil

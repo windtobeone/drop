@@ -1106,12 +1106,23 @@ func (s *Store) generateUniqueCodeLocked() string {
 }
 
 func cleanDirContents(dir string) error {
-	entries, err := os.ReadDir(dir)
+	clean := filepath.Clean(dir)
+	if clean == "/" || clean == "." {
+		return fmt.Errorf("refusing to clean unsafe data directory %q", clean)
+	}
+	entries, err := os.ReadDir(clean)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		// Restrict startup cleanup strictly to Drop-owned temporary files (prevents wiping user files if misconfigured).
+		if strings.HasPrefix(name, "f_") || strings.HasSuffix(name, ".part") {
+			_ = os.Remove(filepath.Join(clean, name))
+		}
 	}
 	return nil
 }
@@ -1172,13 +1183,17 @@ func summarizeTextTitle(content string) string {
 
 func generateID(prefix string) string {
 	var b [12]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed generating id: %v", err))
+	}
 	return prefix + hex.EncodeToString(b[:])
 }
 
 func generateToken() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed generating token: %v", err))
+	}
 	return hex.EncodeToString(b[:])
 }
 
@@ -1198,8 +1213,7 @@ func randomShortCode(length int) string {
 	for i := 0; i < length; i++ {
 		n, err := rand.Int(rand.Reader, max)
 		if err != nil {
-			out[i] = shortCodeAlphabet[0]
-			continue
+			panic(fmt.Sprintf("crypto/rand failed generating pickup code: %v", err))
 		}
 		out[i] = shortCodeAlphabet[n.Int64()]
 	}
