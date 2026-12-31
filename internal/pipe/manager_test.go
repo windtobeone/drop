@@ -155,3 +155,70 @@ func TestPipeRejectCancelAndAuth(t *testing.T) {
 	}
 }
 
+func TestPipePeekOfferNonConsuming(t *testing.T) {
+	readyFired := false
+	mgr := NewManager(10<<20, 5*time.Second, Callbacks{
+		OnReady: func(offer Offer, uploadURL string) {
+			readyFired = true
+		},
+	})
+
+	payload := []byte("head-probe-must-not-consume-pipe-session")
+	created, err := mgr.CreateOffer(CreateParams{
+		Room: "lobby", SenderID: "s1", TargetPeerID: "t1", FileName: "中文报告.pdf", FileSize: int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgr.PeekOffer(created.Offer.ID, "wrong"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+	if _, err := mgr.PeekOffer("pipe_unknown", created.DownloadToken); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// Multiple PeekOffer calls must succeed without firing OnReady or changing status
+	for i := 0; i < 2; i++ {
+		offer, err := mgr.PeekOffer(created.Offer.ID, created.DownloadToken)
+		if err != nil {
+			t.Fatalf("PeekOffer #%d failed: %v", i+1, err)
+		}
+		if offer.FileName != "中文报告.pdf" || offer.FileSize != int64(len(payload)) || offer.Status != "waiting_accept" {
+			t.Fatalf("unexpected peeked offer: %+v", offer)
+		}
+	}
+	if readyFired {
+		t.Fatal("PeekOffer must not fire OnReady")
+	}
+
+	// Subsequent download + upload must still succeed cleanly
+	readyCh := make(chan struct{}, 1)
+	mgr.callbacks.OnReady = func(offer Offer, uploadURL string) {
+		readyCh <- struct{}{}
+	}
+	rec := httptest.NewRecorder()
+	var wg sync.WaitGroup
+	var dlErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dlErr = mgr.ServeDownload(context.Background(), created.Offer.ID, created.DownloadToken, rec)
+	}()
+	select {
+	case <-readyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected OnReady after ServeDownload")
+	}
+	if _, err := mgr.ServeUpload(context.Background(), created.Offer.ID, created.UploadToken, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("ServeUpload failed: %v", err)
+	}
+	wg.Wait()
+	if dlErr != nil {
+		t.Fatalf("ServeDownload failed: %v", dlErr)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("payload mismatch after PeekOffer")
+	}
+}
+

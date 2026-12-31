@@ -14,6 +14,7 @@ import type {
   WelcomePayload,
 } from './types/api';
 import {
+  MOBILE_PIPE_MAX_BYTES,
   cancelPipeSession,
   createPipeOffer,
   createTextSnippet,
@@ -21,9 +22,11 @@ import {
   fetchServerInfo,
   lookupByCode,
   rejectPipeOffer,
+  streamPipeDownload,
   streamPipeUpload,
   triggerNativeDownload,
   uploadTempFile,
+  type PipeDownloadHandle,
   type PipeUploadHandle,
 } from './lib/api';
 import { DropWSClient, type WSState } from './lib/ws';
@@ -132,10 +135,20 @@ export default function App() {
   const selfRef = useRef<PeerInfo | null>(null);
   const pendingPipeFilesRef = useRef<Map<string, File>>(new Map());
   const activePipeUploadRef = useRef<Map<string, PipeUploadHandle>>(new Map());
+  const activePipeDownloadRef = useRef<Map<string, PipeDownloadHandle>>(new Map());
+  const savedBlobUrlsRef = useRef<Map<string, string>>(new Map());
   const toastSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
   selfRef.current = self;
+
+  const revokeSavedBlob = useCallback((pipeId: string) => {
+    const url = savedBlobUrlsRef.current.get(pipeId);
+    if (url) {
+      URL.revokeObjectURL(url);
+      savedBlobUrlsRef.current.delete(pipeId);
+    }
+  }, []);
 
   const notify = useCallback((message: string, variant: ToastVariant = 'info') => {
     if (toastTimerRef.current !== null) {
@@ -151,10 +164,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const downloads = activePipeDownloadRef.current;
+    const blobs = savedBlobUrlsRef.current;
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      downloads.forEach((h) => h.abort());
+      downloads.clear();
+      blobs.forEach((url) => URL.revokeObjectURL(url));
+      blobs.clear();
     };
   }, []);
 
@@ -387,7 +406,7 @@ export default function App() {
                   ? {
                       ...task,
                       status: 'streaming',
-                      bytesTransferred: ev.bytesTransferred,
+                      bytesTransferred: Math.max(task.bytesTransferred, ev.bytesTransferred),
                       totalBytes: ev.totalBytes || task.totalBytes,
                     }
                   : task
@@ -411,13 +430,16 @@ export default function App() {
             const ev = rawPayload as PipeCompletedEvent;
             pendingPipeFilesRef.current.delete(ev.id);
             activePipeUploadRef.current.delete(ev.id);
-            setIncomingOffers((prev) =>
-              prev.map((task) =>
-                task.id === ev.id
-                  ? { ...task, status: 'completed', bytesTransferred: ev.bytesTransferred }
-                  : task
-              )
-            );
+            const hasInPageDownload = activePipeDownloadRef.current.has(ev.id);
+            if (!hasInPageDownload) {
+              setIncomingOffers((prev) =>
+                prev.map((task) =>
+                  task.id === ev.id
+                    ? { ...task, status: 'completed', bytesTransferred: ev.bytesTransferred }
+                    : task
+                )
+              );
+            }
             setOutgoingPipes((prev) =>
               prev.map((task) =>
                 task.id === ev.id
@@ -425,7 +447,9 @@ export default function App() {
                   : task
               )
             );
-            notify('零落盘直通传输已完成', 'success');
+            if (!hasInPageDownload) {
+              notify('零落盘直通传输已完成', 'success');
+            }
             break;
           }
           case 'pipe_rejected': {
@@ -445,6 +469,11 @@ export default function App() {
             if (handle) {
               handle.abort();
               activePipeUploadRef.current.delete(ev.id);
+            }
+            const dlHandle = activePipeDownloadRef.current.get(ev.id);
+            if (dlHandle) {
+              dlHandle.abort();
+              activePipeDownloadRef.current.delete(ev.id);
             }
             pendingPipeFilesRef.current.delete(ev.id);
             setIncomingOffers((prev) =>
@@ -481,10 +510,16 @@ export default function App() {
 
   // Uploads 1 single file copy on the server even when targeting multiple selected peers
   const enqueueTempUploads = useCallback(
-    (files: File[], targetPeers: PeerInfo[] = []) => {
+    (
+      files: File[],
+      targetPeers: PeerInfo[] = [],
+      overrides?: { maxDownloads?: number; successNote?: string }
+    ) => {
       const currentSelf = selfRef.current;
       const targetIds = targetPeers.map((p) => p.id);
       const targetLabel = summarizePeerTargets(targetPeers);
+      const effectiveMaxDownloads =
+        overrides?.maxDownloads !== undefined ? overrides.maxDownloads : maxDownloads;
 
       files.forEach((file) => {
         if (info && info.maxFileSize > 0 && file.size > info.maxFileSize) {
@@ -501,7 +536,7 @@ export default function App() {
           senderName: currentSelf?.displayName || '',
           targetPeerIds: targetIds.length > 0 ? targetIds : undefined,
           ttlSeconds,
-          maxDownloads,
+          maxDownloads: effectiveMaxDownloads,
           onProgress: (loaded, total) => {
             const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
             const speedBps = loaded / elapsedSec;
@@ -531,9 +566,11 @@ export default function App() {
             setUploadTasks((prev) => prev.filter((t) => t.id !== taskId));
             setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
             notify(
-              targetLabel
-                ? `已精准发送“${item.name}”给 ${targetLabel}`
-                : `已投放“${item.name}”（取件码 #${item.code}）`,
+              overrides?.successNote
+                ? overrides.successNote
+                : targetLabel
+                  ? `已精准发送“${item.name}”给 ${targetLabel}`
+                  : `已投放“${item.name}”（取件码 #${item.code}）`,
               'success'
             );
           })
@@ -546,9 +583,10 @@ export default function App() {
     [info, room, ttlSeconds, maxDownloads, notify]
   );
 
-  // Single or multi-peer send from PeerRadar:
-  // - Temp mode: single upload, strictly visible only to selected targets + sender
-  // - Pipe mode: concurrent independent zero-disk pipe offers to each selected peer
+  // Single or multi-peer, single or multi-file send from PeerRadar:
+  // - Temp mode: single copy per file, strictly visible only to selected targets + sender
+  // - Pipe mode: multi-file zero-disk pipe queue; >200 MiB files to mobile/tablet auto-route
+  //   to targeted burn-after-download temp storage (maxDownloads = selected mobile count)
   const handleSendFilesToPeers = useCallback(
     async (targetPeers: PeerInfo[], files: File[]) => {
       if (targetPeers.length === 0 || files.length === 0) return;
@@ -559,27 +597,61 @@ export default function App() {
         return;
       }
 
-      if (files.length > 1) {
-        notify('多文件批量发送已自动切换为定向临时暂存模式（仅所选设备可见）', 'info');
-        enqueueTempUploads(files, targetPeers);
-        setSelectedPeerIds([]);
-        return;
-      }
-
-      const file = files[0];
-      if (info && info.maxFileSize > 0 && file.size > info.maxFileSize) {
-        notify(`无法发送“${file.name}”：超过单文件大小上限`, 'destructive');
-        return;
-      }
-
       const currentSelf = selfRef.current;
       if (!currentSelf) {
         notify('尚未连接到局域网房间，请稍后重试', 'destructive');
         return;
       }
 
+      const validFiles: File[] = [];
+      for (const file of files) {
+        if (info && info.maxFileSize > 0 && file.size > info.maxFileSize) {
+          notify(`无法发送“${file.name}”：超过单文件大小上限`, 'destructive');
+          continue;
+        }
+        validFiles.push(file);
+      }
+      if (validFiles.length === 0) return;
+
+      interface DirectPipePlan {
+        file: File;
+        peer: PeerInfo;
+      }
+      const directPlans: DirectPipePlan[] = [];
+      let mobileLargeFallbackCount = 0;
+
+      for (const file of validFiles) {
+        const mobileLargeTargets = targetPeers.filter(
+          (p) =>
+            (p.deviceType === 'mobile' || p.deviceType === 'tablet') &&
+            file.size > MOBILE_PIPE_MAX_BYTES
+        );
+        const directTargets = targetPeers.filter(
+          (p) =>
+            !((p.deviceType === 'mobile' || p.deviceType === 'tablet') &&
+              file.size > MOBILE_PIPE_MAX_BYTES)
+        );
+
+        if (mobileLargeTargets.length > 0) {
+          mobileLargeFallbackCount += 1;
+          enqueueTempUploads([file], mobileLargeTargets, {
+            maxDownloads: mobileLargeTargets.length,
+            successNote: `大文件“${file.name}”已按阅后即焚定向投放，移动设备下载后自动删盘`,
+          });
+        }
+        for (const peer of directTargets) {
+          directPlans.push({ file, peer });
+        }
+      }
+
+      if (mobileLargeFallbackCount > 0 && directPlans.length === 0) {
+        setSelectedPeerIds([]);
+        notify('大文件（>200MB）发往移动设备已自动转为阅后即焚断点直传（下载后立即删盘）', 'info');
+        return;
+      }
+
       const results = await Promise.allSettled(
-        targetPeers.map((peer) =>
+        directPlans.map(({ file, peer }) =>
           createPipeOffer({
             room,
             senderId: currentSelf.id,
@@ -588,7 +660,7 @@ export default function App() {
             fileName: file.name,
             fileSize: file.size,
             mimeType: file.type || 'application/octet-stream',
-          })
+          }).then((res) => ({ res, file }))
         )
       );
 
@@ -597,7 +669,8 @@ export default function App() {
 
       for (const r of results) {
         if (r.status === 'fulfilled') {
-          const { pipe } = r.value;
+          const { pipe } = r.value.res;
+          const file = r.value.file;
           pendingPipeFilesRef.current.set(pipe.id, file);
           createdTasks.push({
             id: pipe.id,
@@ -616,11 +689,13 @@ export default function App() {
       if (createdTasks.length > 0) {
         setOutgoingPipes((prev) => [...createdTasks, ...prev]);
         setSelectedPeerIds([]);
-        if (createdTasks.length > 1) {
+        if (mobileLargeFallbackCount > 0) {
+          notify('已发起零落盘直通；发往移动设备的大文件已自动转为阅后即焚断点直传', 'info');
+        } else if (createdTasks.length > 1) {
           notify(
             failedCount > 0
-              ? `已向 ${createdTasks.length} 台设备发起并发直通（${failedCount} 台已离线）`
-              : `已向 ${createdTasks.length} 台设备并发发起零落盘直通邀请`,
+              ? `已发起 ${createdTasks.length} 项零落盘直通邀请（${failedCount} 项失败）`
+              : `已发起 ${createdTasks.length} 项零落盘直通邀请`,
             'info'
           );
         }
@@ -720,13 +795,85 @@ export default function App() {
     [notify]
   );
 
-  const handleAcceptPipe = useCallback((task: ActivePipeTask) => {
-    if (!task.downloadUrl) return;
-    setIncomingOffers((prev) =>
-      prev.map((x) => (x.id === task.id ? { ...x, status: 'waiting_upload' } : x))
-    );
-    triggerNativeDownload(task.downloadUrl);
-  }, []);
+  const handleAcceptPipe = useCallback(
+    (task: ActivePipeTask) => {
+      if (!task.downloadUrl) return;
+      setIncomingOffers((prev) =>
+        prev.map((x) =>
+          x.id === task.id ? { ...x, status: 'waiting_upload', bytesTransferred: 0, speedBps: 0 } : x
+        )
+      );
+
+      const localDevice = selfRef.current?.deviceType || detectLocalDeviceType();
+      const useInPageStream =
+        localDevice !== 'desktop' || task.offer.fileSize <= MOBILE_PIPE_MAX_BYTES;
+
+      if (!useInPageStream) {
+        triggerNativeDownload(task.downloadUrl, task.offer.fileName);
+        return;
+      }
+
+      let streamStartedAt = 0;
+      const handle = streamPipeDownload(
+        task.downloadUrl,
+        task.offer.fileName,
+        task.offer.mimeType,
+        task.offer.fileSize,
+        (loaded, total) => {
+          if (streamStartedAt === 0 && loaded > 0) {
+            streamStartedAt = performance.now();
+          }
+          const elapsedSec =
+            streamStartedAt > 0 ? Math.max(0.1, (performance.now() - streamStartedAt) / 1000) : 0.1;
+          const speedBps = loaded / elapsedSec;
+          setIncomingOffers((prev) =>
+            prev.map((x) =>
+              x.id === task.id
+                ? {
+                    ...x,
+                    status: 'streaming',
+                    bytesTransferred: Math.max(x.bytesTransferred, loaded),
+                    totalBytes: total || x.totalBytes,
+                    speedBps,
+                  }
+                : x
+            )
+          );
+        }
+      );
+
+      activePipeDownloadRef.current.set(task.id, handle);
+      handle.promise
+        .then(({ blobUrl, bytesTransferred }) => {
+          activePipeDownloadRef.current.delete(task.id);
+          savedBlobUrlsRef.current.set(task.id, blobUrl);
+          setIncomingOffers((prev) =>
+            prev.map((x) =>
+              x.id === task.id
+                ? {
+                    ...x,
+                    status: 'completed',
+                    bytesTransferred,
+                    savedBlobUrl: blobUrl,
+                  }
+                : x
+            )
+          );
+          notify('零落盘直通接收完成，已触发保存', 'success');
+        })
+        .catch((err: Error) => {
+          activePipeDownloadRef.current.delete(task.id);
+          setIncomingOffers((prev) =>
+            prev.map((x) => {
+              if (x.id !== task.id) return x;
+              if (x.status === 'completed' || x.status === 'cancelled') return x;
+              return { ...x, status: 'failed', reason: err.message };
+            })
+          );
+        });
+    },
+    [notify]
+  );
 
   const handleRejectPipe = useCallback(
     async (task: ActivePipeTask) => {
@@ -747,6 +894,12 @@ export default function App() {
         handle.abort();
         activePipeUploadRef.current.delete(task.id);
       }
+      const dlHandle = activePipeDownloadRef.current.get(task.id);
+      if (dlHandle) {
+        dlHandle.abort();
+        activePipeDownloadRef.current.delete(task.id);
+      }
+      revokeSavedBlob(task.id);
       pendingPipeFilesRef.current.delete(task.id);
       try {
         await cancelPipeSession(task.id, selfRef.current?.id || '');
@@ -760,7 +913,7 @@ export default function App() {
       }
       notify('已取消直通传输', 'info');
     },
-    [notify]
+    [notify, revokeSavedBlob]
   );
 
   const lanBaseUrls = useMemo(() => buildLanBaseUrls(info), [info]);
@@ -865,9 +1018,10 @@ export default function App() {
         onAcceptPipe={handleAcceptPipe}
         onRejectPipe={(task) => void handleRejectPipe(task)}
         onCancelPipe={(task) => void handleCancelPipe(task)}
-        onDismissIncoming={(pipeId) =>
-          setIncomingOffers((prev) => prev.filter((x) => x.id !== pipeId))
-        }
+        onDismissIncoming={(pipeId) => {
+          revokeSavedBlob(pipeId);
+          setIncomingOffers((prev) => prev.filter((x) => x.id !== pipeId));
+        }}
         onDismissOutgoing={(pipeId) =>
           setOutgoingPipes((prev) => prev.filter((x) => x.id !== pipeId))
         }

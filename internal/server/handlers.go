@@ -541,6 +541,34 @@ func (s *Server) handleCancelPipe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
 }
 
+func (s *Server) handleHeadPipe(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+
+	offer, err := s.pipes.PeekOffer(id, token)
+	if err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		switch {
+		case errors.Is(err, pipe.ErrNotFound):
+			w.WriteHeader(http.StatusNotFound)
+		case errors.Is(err, pipe.ErrForbidden):
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusConflict)
+		}
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", storage.ContentDispositionHeader(offer.FileName))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	if offer.FileSize >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(offer.FileSize, 10))
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 func (s *Server) handleDownloadPipe(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	token := strings.TrimSpace(r.URL.Query().Get("token"))

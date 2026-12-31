@@ -161,6 +161,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/pipes", s.handleCreatePipe)
 	s.mux.HandleFunc("POST /api/pipes/{id}/reject", s.handleRejectPipe)
 	s.mux.HandleFunc("POST /api/pipes/{id}/cancel", s.handleCancelPipe)
+	s.mux.HandleFunc("HEAD /api/pipes/{id}/download", s.handleHeadPipe)
 	s.mux.HandleFunc("GET /api/pipes/{id}/download", s.handleDownloadPipe)
 	s.mux.HandleFunc("PUT /api/pipes/{id}/upload", s.handleUploadPipe)
 

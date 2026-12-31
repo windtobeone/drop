@@ -267,6 +267,32 @@ func TestEndToEndHTTPAndHTTPS(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// Verify HEAD probe returns metadata headers without consuming the pipe session
+			headResp, err := httpClient.Head(ts.URL + offerEv.DownloadURL)
+			if err != nil {
+				t.Fatalf("HEAD pipe failed: %v", err)
+			}
+			_ = headResp.Body.Close()
+			if headResp.StatusCode != http.StatusOK {
+				t.Fatalf("expected 200 on HEAD pipe, got %d", headResp.StatusCode)
+			}
+			if headResp.ContentLength != int64(len(pipePayload)) {
+				t.Fatalf("expected HEAD Content-Length=%d, got %d", len(pipePayload), headResp.ContentLength)
+			}
+			if headResp.Header.Get("Content-Disposition") == "" {
+				t.Fatalf("expected HEAD Content-Disposition header")
+			}
+
+			// Invalid token on HEAD must return 403
+			badHeadResp, err := httpClient.Head(ts.URL + strings.Split(offerEv.DownloadURL, "?")[0] + "?token=invalid")
+			if err != nil {
+				t.Fatalf("HEAD pipe bad token request failed: %v", err)
+			}
+			_ = badHeadResp.Body.Close()
+			if badHeadResp.StatusCode != http.StatusForbidden {
+				t.Fatalf("expected 403 on bad HEAD token, got %d", badHeadResp.StatusCode)
+			}
+
 			// peerB starts HTTP GET download concurrently
 			dlResultCh := make(chan []byte, 1)
 			dlErrCh := make(chan error, 1)

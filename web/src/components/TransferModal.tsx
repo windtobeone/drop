@@ -18,6 +18,7 @@ export interface ActivePipeTask {
   direction: 'outgoing' | 'incoming';
   offer: PipeOffer;
   downloadUrl?: string;
+  savedBlobUrl?: string;
   status:
     | 'waiting_accept'
     | 'waiting_upload'
@@ -252,15 +253,29 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                 取消传输
               </button>
             ) : (
-              <button
-                type="button"
-                onClick={() => onDismissIncoming(activeIncoming.id)}
-                className="hig-btn"
-                data-variant="secondary"
-                data-size="md"
-              >
-                {queuedIncomingCount > 0 ? '处理下一项' : '关闭窗口'}
-              </button>
+              <>
+                {activeIncoming.status === 'completed' && activeIncoming.savedBlobUrl && (
+                  <a
+                    href={activeIncoming.savedBlobUrl}
+                    download={activeIncoming.offer.fileName}
+                    className="hig-btn"
+                    data-variant="primary"
+                    data-size="md"
+                  >
+                    <Download className="w-4 h-4" />
+                    重新保存文件
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onDismissIncoming(activeIncoming.id)}
+                  className="hig-btn"
+                  data-variant="secondary"
+                  data-size="md"
+                >
+                  {queuedIncomingCount > 0 ? '处理下一项' : '关闭窗口'}
+                </button>
+              </>
             )
           ) : undefined
         }
@@ -287,7 +302,9 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-text" />
                     {activeIncoming.status === 'waiting_upload'
                       ? '正在等待发送端开始推流…'
-                      : '正在高速直通接收…'}
+                      : activeIncoming.speedBps > 0
+                        ? `正在直通接收 ${formatSpeed(activeIncoming.speedBps)}`
+                        : '正在高速直通接收…'}
                   </span>
                   <span className="hig-mono">
                     {activeIncoming.totalBytes > 0
@@ -321,7 +338,9 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               <div className="hig-banner" data-variant="success">
                 <span className="inline-flex items-center gap-2 hig-caption text-success-text font-medium">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  直通接收已完成，浏览器已将文件保存至本地
+                  {activeIncoming.savedBlobUrl
+                    ? '直通接收已完成，已触发保存；若浏览器未自动下载，请点击下方「重新保存文件」'
+                    : '直通接收已完成，浏览器已将文件保存至本地'}
                 </span>
               </div>
             )}

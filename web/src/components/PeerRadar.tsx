@@ -282,16 +282,21 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
         </div>
 
         {/* Mode Explanation Banner + Multi-select / Select-All Controls */}
-        <div data-no-marquee="true" className="relative z-10 mt-3 hig-banner items-center">
-          <div className="flex items-center gap-2 hig-caption text-text-primary min-w-0">
+        <div
+          data-no-marquee="true"
+          className="relative z-10 mt-3 hig-banner flex-col sm:flex-row sm:items-center gap-2.5"
+        >
+          <div className="flex items-start sm:items-center gap-2 hig-caption text-text-primary min-w-0">
             {transferMode === 'pipe' ? (
               <>
-                <Zap className="w-4 h-4 text-accent-text shrink-0" />
-                <span>直通模式：纯内存流实时透传，0 字节写盘；拉框或多选时并发独立直通互不阻塞</span>
+                <Zap className="w-4 h-4 text-accent-text shrink-0 mt-0.5 sm:mt-0" />
+                <span>
+                  直通模式：纯内存流实时透传，0 字节写盘，支持多文件发送；发往手机的大文件（&gt;200MB）自动阅后即焚断点直传
+                </span>
               </>
             ) : (
               <>
-                <Archive className="w-4 h-4 text-accent-text shrink-0" />
+                <Archive className="w-4 h-4 text-accent-text shrink-0 mt-0.5 sm:mt-0" />
                 <span>暂存模式：仅上传 1 份，严格仅所选设备可见，按右侧 TTL / 阅后即焚自动清理</span>
               </>
             )}
@@ -531,7 +536,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          multiple={transferMode === 'temp'}
+          multiple
           className="hidden"
           onChange={handleFilePicked}
         />
@@ -540,27 +545,40 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
       {/* HIG Floating Batch Action Bar (appears when >= 1 peer is selected) */}
       {selectedPeers.length > 0 && (
         <div
-          className="hig-floating-bar hig-glass animate-float-in"
+          className="hig-floating-bar hig-glass drop-floating-bar"
           role="region"
           aria-label="多设备定向群发操作栏"
         >
-          <span className="hig-card-title hig-tabular-nums whitespace-nowrap">
-            已选 {selectedPeers.length} 台设备
-          </span>
-          <div className="hig-actions">
+          <div className="flex items-center justify-between gap-3 sm:contents">
+            <span className="hig-card-title hig-tabular-nums whitespace-nowrap">
+              已选 {selectedPeers.length} 台设备
+            </span>
+            <button
+              type="button"
+              onClick={handleClearAll}
+              className="hig-btn sm:order-last shrink-0"
+              data-variant="ghost"
+              data-size="sm"
+            >
+              清空选择
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
             <button
               type="button"
               onClick={() => pickFilesForTargets(selectedPeers)}
-              className="hig-btn"
+              className="hig-btn w-full sm:w-auto"
               data-variant="primary"
               data-size="sm"
             >
               {transferMode === 'pipe' ? (
-                <Zap className="w-3.5 h-3.5" />
+                <Zap className="w-3.5 h-3.5 shrink-0" />
               ) : (
-                <FileUp className="w-3.5 h-3.5" />
+                <FileUp className="w-3.5 h-3.5 shrink-0" />
               )}
-              {transferMode === 'pipe' ? '直通发送文件' : '暂存发送文件'}
+              <span className="truncate">
+                {transferMode === 'pipe' ? '直通发送文件' : '暂存发送文件'}
+              </span>
             </button>
             <button
               type="button"
@@ -568,21 +586,12 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
                 onOpenTextToPeers(selectedPeers);
                 setMultiSelectMode(false);
               }}
-              className="hig-btn"
+              className="hig-btn w-full sm:w-auto"
               data-variant="secondary"
               data-size="sm"
             >
-              <MessageSquarePlus className="w-3.5 h-3.5" />
-              群发纯文本
-            </button>
-            <button
-              type="button"
-              onClick={handleClearAll}
-              className="hig-btn"
-              data-variant="ghost"
-              data-size="sm"
-            >
-              清空选择
+              <MessageSquarePlus className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">群发纯文本</span>
             </button>
           </div>
         </div>

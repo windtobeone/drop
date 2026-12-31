@@ -99,20 +99,26 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
   return (
     <header className="hig-header hig-glass drop-fixed-header">
-      <div className="w-full max-w-[1440px] mx-auto flex items-center justify-between gap-4">
+      <div className="w-full max-w-[1440px] mx-auto flex items-center justify-between gap-2 sm:gap-4">
         {/* Brand, Connection Status & Storage Quota */}
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-md bg-accent text-text-on-accent flex items-center justify-center shadow-xs shrink-0">
-            <Radio className="w-5 h-5" />
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-md bg-accent text-text-on-accent flex items-center justify-center shadow-xs shrink-0">
+            <Radio className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="hig-section-title">Drop</span>
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <span className="hig-section-title whitespace-nowrap">Drop</span>
               <span
-                className="hig-badge hig-tabular-nums"
+                className="hig-badge hig-tabular-nums whitespace-nowrap shrink-0"
                 data-variant={wsState === 'connected' ? 'success' : 'warning'}
               >
-                {wsState === 'connected' ? `${peerCount} 台在线` : '重连中'}
+                {wsState === 'connected' ? (
+                  <span>
+                    {peerCount} <span className="hidden sm:inline">台</span>在线
+                  </span>
+                ) : (
+                  '重连中'
+                )}
               </span>
             </div>
             <div className="hidden sm:flex items-center gap-2 hig-caption hig-tabular-nums mt-0.5">
@@ -132,20 +138,20 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
 
         {/* Center Room Switcher */}
-        <div className="relative">
+        <div className="relative min-w-0 shrink">
           <button
             type="button"
             onClick={() => {
               setRoomMenuOpen((v) => !v);
               setRoomError('');
             }}
-            className="hig-btn"
+            className="hig-btn max-w-full px-2.5 sm:px-3"
             data-variant="secondary"
             data-size="md"
             aria-expanded={roomMenuOpen}
           >
             <DoorOpen className="w-4 h-4 shrink-0 text-accent-text" />
-            <span className="max-w-[120px] sm:max-w-[180px] truncate">
+            <span className="max-w-[78px] sm:max-w-[180px] truncate">
               {isLobby ? '局域网大厅' : `房间 #${room}`}
             </span>
           </button>
@@ -248,11 +254,11 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
 
         {/* Right Quick Actions */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={onOpenLanQr}
-            className="hig-btn"
+            className="hig-btn px-2.5 md:px-3"
             data-variant="secondary"
             data-size="md"
             aria-label="显示扫码互联二维码"

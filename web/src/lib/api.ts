@@ -229,15 +229,146 @@ export function streamPipeUpload(
 }
 
 /**
- * Triggers a native browser download without buffering the file in JS memory.
+ * Maximum file size (200 MiB) buffered in browser memory for Scheme A in-page
+ * fetch() zero-disk streaming. Larger files targeting mobile/tablet devices
+ * automatically fall back to targeted burn-after-download temp storage.
  */
-export function triggerNativeDownload(url: string): void {
-  const iframe = document.createElement('iframe');
-  iframe.style.display = 'none';
-  iframe.src = url;
-  document.body.appendChild(iframe);
+export const MOBILE_PIPE_MAX_BYTES = 200 * 1024 * 1024;
+
+export interface PipeDownloadResult {
+  blobUrl: string;
+  bytesTransferred: number;
+}
+
+export interface PipeDownloadHandle {
+  promise: Promise<PipeDownloadResult>;
+  abort: () => void;
+}
+
+export function triggerBlobSave(blobUrl: string, fileName: string): void {
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = fileName || 'download';
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
   window.setTimeout(() => {
-    iframe.remove();
-  }, 60_000);
+    a.remove();
+  }, 1000);
+}
+
+/**
+ * Scheme A receiver-side in-page streaming download via fetch + ReadableStream.
+ * Eliminates mobile browsers' hidden-iframe handoff to external DownloadManagers
+ * that issue a second GET/HEAD and break one-shot zero-disk io.Pipe streams.
+ */
+export function streamPipeDownload(
+  downloadUrl: string,
+  fileName: string,
+  mimeType: string,
+  expectedSize: number,
+  onProgress?: (loaded: number, total: number) => void
+): PipeDownloadHandle {
+  const controller = new AbortController();
+
+  const promise = (async (): Promise<PipeDownloadResult> => {
+    let res: Response;
+    try {
+      res = await fetch(downloadUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        signal: controller.signal,
+      });
+    } catch {
+      if (controller.signal.aborted) {
+        throw new Error('直通传输已取消');
+      }
+      throw new Error('直通下载连接中断，请检查局域网连接');
+    }
+
+    if (!res.ok) {
+      throw new Error(await parseError(res));
+    }
+
+    const headerLen = Number(res.headers.get('Content-Length') || 0);
+    const total = expectedSize > 0 ? expectedSize : headerLen > 0 ? headerLen : 0;
+    const chunks: BlobPart[] = [];
+    let received = 0;
+
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      let lastEmit = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            const ab: ArrayBuffer =
+              value.byteOffset === 0 &&
+              value.byteLength === value.buffer.byteLength &&
+              value.buffer instanceof ArrayBuffer
+                ? value.buffer
+                : value.slice().buffer;
+            chunks.push(ab);
+            received += value.byteLength;
+            const now = performance.now();
+            if (onProgress && now - lastEmit >= 120) {
+              lastEmit = now;
+              onProgress(received, total);
+            }
+          }
+        }
+      } catch {
+        if (controller.signal.aborted) {
+          throw new Error('直通传输已取消');
+        }
+        throw new Error('接收文件流中断');
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      chunks.push(buf);
+      received = buf.byteLength;
+    }
+
+    if (expectedSize > 0 && received !== expectedSize) {
+      throw new Error('接收字节数不完整，传输已中断');
+    }
+
+    if (onProgress) {
+      onProgress(received, total || received);
+    }
+
+    const blob = new Blob(chunks, {
+      type: mimeType || 'application/octet-stream',
+    });
+    const blobUrl = URL.createObjectURL(blob);
+    triggerBlobSave(blobUrl, fileName);
+
+    return { blobUrl, bytesTransferred: received };
+  })();
+
+  return {
+    promise,
+    abort: () => controller.abort(),
+  };
+}
+
+/**
+ * Triggers a native browser download without buffering the file in JS memory
+ * (used for > 200 MiB desktop streams; server sends Content-Disposition: attachment).
+ */
+export function triggerNativeDownload(url: string, fileName?: string): void {
+  const a = document.createElement('a');
+  a.href = url;
+  if (fileName) a.download = fileName;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  window.setTimeout(() => {
+    a.remove();
+  }, 1000);
 }
 

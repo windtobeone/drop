@@ -275,6 +275,25 @@ func (m *Manager) CloseAll() {
 	}
 }
 
+// PeekOffer validates the download token and returns offer metadata without
+// modifying state or triggering OnReady (used by non-consuming HEAD probes).
+func (m *Manager) PeekOffer(id, token string) (Offer, error) {
+	sess := m.getSession(id)
+	if sess == nil {
+		return Offer{}, ErrNotFound
+	}
+
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if token == "" || sess.downloadToken != token {
+		return Offer{}, ErrForbidden
+	}
+	if sess.finalized || (sess.offer.Status != "waiting_accept" && sess.offer.Status != "waiting_upload") {
+		return Offer{}, ErrInvalidState
+	}
+	return sess.offer, nil
+}
+
 // ServeDownload attaches the receiver's HTTP response to the memory pipe and signals the sender.
 func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.ResponseWriter) error {
 	sess := m.getSession(id)

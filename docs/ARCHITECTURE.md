@@ -146,11 +146,16 @@ stateDiagram-v2
     failed --> [*]
 ```
 
-**关键防死锁与零落盘保证**：
-- 接收端在收到 WS 事件 `pipe_offer` 后，点击接受即先发起原生下载请求 `GET /api/pipes/{id}/download?token=<downloadToken>`；
-- 后端收到下载请求后，再通过 WS 向发送端下发 `pipe_ready`（附带 `uploadUrl`）；
+**关键防死锁、移动端兼容（方案 A）与零落盘保证**：
+- 接收端在收到 WS 事件 `pipe_offer` 后，点击接受即发起 `GET /api/pipes/{id}/download?token=<downloadToken>`；
+- **非消费型 `HEAD` 探测保护**：服务端单独注册 `HEAD /api/pipes/{id}/download`，通过 `PipeManager.PeekOffer` 校验令牌与会话状态后仅返回 `Content-Type`、`Content-Disposition`、`Content-Length` 等元数据响应头，**绝不消耗或提前启动一次性 `io.Pipe`**；
+- **移动端直通下载方案 A（页面内 `fetch` 流式接收 + 大文件自动阅后即焚兜底）**：
+  - 接收端对 `≤ 200 MiB` 文件（及移动端接收场景）采用页面内 `fetch()` + `ReadableStream` 分块拉流，彻底规避移动端浏览器（夸克/Chrome Android/系统下载器）在隐藏 `<iframe>` 下载时因交接给外部 `DownloadManager` 发起二次 `GET` 导致一次性管道被提前消费、手机卡 `0%` 的问题；拉流完成后由本地 `Blob URL` 触发 `<a download>` 保存，并在完成弹窗保留一键「重新保存文件」入口直至弹窗关闭；
+  - 桌面端接收 `> 200 MiB` 超大文件时仍使用浏览器原生下载（`<a download>`），保持浏览器恒定低内存直写磁盘；
+  - 发送端处于零落盘直通模式且向 `mobile` / `tablet` 设备发送 `> 200 MiB` 文件时，自动将对应移动目标切换为**定向阅后即焚暂存**（`maxDownloads = 选中移动设备数`，严格仅收发双方可见），兼顾移动系统下载器 `HEAD`/`Range` 断点续传与下载即删盘；
+- 后端收到 `GET` 下载请求后，再通过 WS 向发送端下发 `pipe_ready`（附带 `uploadUrl`）；
 - 发送端收到 `pipe_ready` 后立即 `PUT /api/pipes/{id}/upload?token=<uploadToken>` 推流；
-- 后端仅分配固定 256KB 内存缓冲配合 `io.Pipe`，**0 字节写入磁盘**；双方任意一端断开（`r.Context().Done()`）都会立刻关闭管道并通知另一端清理状态。
+- 后端仅分配固定 256KB 内存缓冲配合 `io.Pipe`，**0 字节写入磁盘**；双方任意一端断开（`r.Context().Done()`）或接收端触发 `AbortController` 取消都会立刻关闭管道并通知另一端清理状态。
 
 ---
 
@@ -262,7 +267,8 @@ stateDiagram-v2
 | `POST` | `/api/pipes` | 发起零落盘内存管道直通邀请，JSON body `{room, senderId, senderName, targetPeerId, fileName, fileSize, mimeType}`，返回 `201 Created` + `{"pipe": PipeOffer, "uploadToken": "..."}` |
 | `POST` | `/api/pipes/{id}/reject` | 接收端拒绝直通邀请，JSON body `{peerId}`，返回 `{"status":"rejected"}` |
 | `POST` | `/api/pipes/{id}/cancel` | 发送端或接收端取消直通会话，JSON body `{peerId}`，返回 `{"status":"cancelled"}` |
-| `GET` | `/api/pipes/{id}/download?token={downloadToken}` | 接收端发起原生下载流，挂载成功后服务端向发送端下发 `pipe_ready` |
+| `HEAD` | `/api/pipes/{id}/download?token={downloadToken}` | 非消费型元数据探测（`PeekOffer`），仅校验令牌与状态并返回 `Content-Length`/`Content-Disposition` 响应头，不消耗管道亦不触发 `pipe_ready` |
+| `GET` | `/api/pipes/{id}/download?token={downloadToken}` | 接收端发起下载流（`≤ 200 MiB` 由页面内 `fetch` 流式接收，桌面端 `> 200 MiB` 走浏览器原生下载），挂载成功后服务端向发送端下发 `pipe_ready` |
 | `PUT` | `/api/pipes/{id}/upload?token={uploadToken}` | 发送端流式推送文件体，经 `io.Pipe` 实时透传给接收端下载流，完成后返回 `{"status":"completed","bytesTransferred":number}` |
 
 ---
@@ -330,7 +336,10 @@ stateDiagram-v2
    - Toast 严格执行全局单例原地顶替（`.hig-toast-region` + `.hig-toast` + `data-updating`，最多 1 条、3000ms 自动消隐），且绝不对主题切换、Tab 切换等即时 UI 变更弹多余 Toast。
    - 所有纯图标按钮接入即时深色胶囊 `HigTooltip`（`[data-tooltip]` + `aria-label`，视口定位防裁剪）。
    - 房间暂存栏支持内容筛选并严格区分“初始无数据空状态”与“筛选无结果空状态（含一键清空筛选条件）”。
-   - **在线设备雷达多选精准群发（方案 A）**：支持在雷达区按住鼠标左键直接拉框圈选多台设备（支持 `Shift`/`Ctrl`/`Cmd` 累加）；设备卡片左上角提供扩大热区（`36×36px`，触屏 `44×44px`）的 `.hig-checkbox` 复选框；顶栏提供「多选设备 / 退出多选」与「全选设备 / 取消全选」（开启多选态、已选 ≥ 1 台或按住 `Ctrl`/`Cmd` 点卡片时点击卡片任意位置均为切换勾选，非多选态保留 1 对 1 秒发与外部拖拽发送）；勾选 ≥ 1 台设备时底部居中浮出 `.hig-floating-bar.hig-glass` 批量操作条。临时暂存模式下 1 次上传精准仅所选 N 人可见；零落盘直通模式下同时向所选 N 人并发发起独立直通管道（前端进度栏支持多路并发展示与独立取消）。
+   - **在线设备雷达多选精准群发、双模式多文件与移动端响应式适配（方案 A）**：
+     - 文件选择器在**零落盘直通与临时暂存双模式下均默认开启多选（`multiple`）**：暂存模式下多文件并发流式上传（1 份存储仅所选设备可见）；直通模式下支持多文件队列直通（接收端弹窗逐项确认接收，每次点击均具备独立用户手势并走页面内 `fetch` 流式保存），且当发送 `> 200 MiB` 文件至 `mobile`/`tablet` 设备时自动分流至定向阅后即焚暂存。
+     - 支持在雷达区按住鼠标左键直接拉框圈选多台设备（支持 `Shift`/`Ctrl`/`Cmd` 累加）；设备卡片左上角提供扩大热区（`36×36px`，触屏 `44×44px`）的 `.hig-checkbox` 复选框；顶栏提供「多选设备 / 退出多选」与「全选设备 / 取消全选」（开启多选态、已选 ≥ 1 台或按住 `Ctrl`/`Cmd` 点卡片时点击卡片任意位置均为切换勾选，非多选态保留 1 对 1 秒发与外部拖拽发送）。
+     - **移动端布局防截断与防折行**：顶栏在线人数 `.hig-badge` 强制 `white-space: nowrap; flex-shrink: 0` 并在窄屏紧凑排布（`< 640px` 显示 `N 在线`、`≥ 640px` 显示 `N 台在线`），杜绝纵排折行与品牌标题重叠；底部多选操作条（`.hig-floating-bar.hig-glass.drop-floating-bar`）使用独立居中共存动画（严禁叠加会覆写 `translateX(-50%)` 的通用 `animate-float-in`），桌面端严格水平居中，移动端（`< 640px`）自动切换为全宽底栏（`left: 12px; right: 12px`）与两列等宽主次操作按钮，彻底消除右偏裁剪。
 
 ---
 
