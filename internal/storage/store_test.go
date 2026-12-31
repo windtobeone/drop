@@ -318,3 +318,48 @@ func TestStoreCodePrivateVisibilityCustomCodeAndOwnerDelete(t *testing.T) {
 	}
 }
 
+func TestStoreUpdatePeerNameSyncsSenderAndTargets(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 1024, 4096, 30*time.Minute, 24*time.Hour, true, Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := store.SaveFile(context.Background(), SaveFileParams{
+		Room:            "lobby",
+		FileName:        "doc.md",
+		SenderID:        "p_alice",
+		SenderName:      "666",
+		Visibility:      VisibilityCode,
+		TargetPeerIDs:   nil,
+		TargetPeerNames: nil,
+	}, bytes.NewReader([]byte("hello")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt, err := store.SaveText(SaveTextParams{
+		Room:            "lobby",
+		Content:         "for alice",
+		SenderID:        "p_bob",
+		SenderName:      "Bob",
+		TargetPeerIDs:   []string{"p_alice", "p_carol"},
+		TargetPeerNames: []string{"666", "Carol"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n := store.UpdatePeerName("p_alice", "张三"); n != 2 {
+		t.Fatalf("expected 2 updated items, got %d", n)
+	}
+
+	gotF, err := store.GetByCode(f.Code)
+	if err != nil || gotF.SenderName != "张三" {
+		t.Fatalf("expected updated SenderName=张三, got %+v err=%v", gotF, err)
+	}
+	gotTxt, err := store.GetByCode(txt.Code)
+	if err != nil || len(gotTxt.TargetPeerNames) != 2 || gotTxt.TargetPeerNames[0] != "张三" || gotTxt.TargetPeerNames[1] != "Carol" {
+		t.Fatalf("expected updated TargetPeerNames=[张三 Carol], got %+v err=%v", gotTxt, err)
+	}
+}
+

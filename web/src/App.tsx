@@ -436,6 +436,58 @@ export default function App() {
             if (selfRef.current?.id === peer.id) {
               setSelf(peer);
             }
+            setItems((prev) =>
+              prev.map((item) => {
+                let changed = false;
+                let nextSenderName = item.senderName;
+                let nextTargetNames = item.targetPeerNames;
+                if (item.senderId === peer.id && item.senderName !== peer.displayName) {
+                  nextSenderName = peer.displayName;
+                  changed = true;
+                }
+                if (
+                  item.targetPeerIds &&
+                  item.targetPeerNames &&
+                  item.targetPeerIds.length === item.targetPeerNames.length &&
+                  item.targetPeerIds.includes(peer.id)
+                ) {
+                  const updatedNames = item.targetPeerNames.map((name, idx) =>
+                    item.targetPeerIds![idx] === peer.id ? peer.displayName : name
+                  );
+                  if (updatedNames.some((name, idx) => name !== item.targetPeerNames![idx])) {
+                    nextTargetNames = updatedNames;
+                    changed = true;
+                  }
+                }
+                return changed
+                  ? { ...item, senderName: nextSenderName, targetPeerNames: nextTargetNames }
+                  : item;
+              })
+            );
+            setPickupItem((prev) =>
+              prev && prev.senderId === peer.id && prev.senderName !== peer.displayName
+                ? { ...prev, senderName: peer.displayName }
+                : prev
+            );
+            setCreatedPrivateItem((prev) =>
+              prev && prev.senderId === peer.id && prev.senderName !== peer.displayName
+                ? { ...prev, senderName: peer.displayName }
+                : prev
+            );
+            setOutgoingPipes((prev) =>
+              prev.map((task) =>
+                task.offer.targetPeerId === peer.id && task.offer.targetPeerName !== peer.displayName
+                  ? { ...task, offer: { ...task.offer, targetPeerName: peer.displayName } }
+                  : task
+              )
+            );
+            setIncomingOffers((prev) =>
+              prev.map((task) =>
+                task.offer.senderId === peer.id && task.offer.senderName !== peer.displayName
+                  ? { ...task, offer: { ...task.offer, senderName: peer.displayName } }
+                  : task
+              )
+            );
             break;
           }
           case 'item_added': {

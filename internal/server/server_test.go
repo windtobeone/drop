@@ -709,3 +709,66 @@ func TestPrivatePickupCodeAndDeleteOwnership(t *testing.T) {
 	_ = okDelResp.Body.Close()
 }
 
+func TestRenameSyncsExistingTempItems(t *testing.T) {
+	cfg := newTestConfig(t)
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	httpClient := ts.Client()
+
+	wsA, peerA := dialWS(t, ts.URL, false, "room=lobby&name=666")
+	defer func() { _ = wsA.Close() }()
+	wsB, peerB := dialWS(t, ts.URL, false, "room=lobby&name=Bob")
+	defer func() { _ = wsB.Close() }()
+	waitForEvent(t, wsA, "peer_joined")
+
+	// Peer A creates a text item while named "666"
+	resp, err := httpClient.Post(
+		ts.URL+"/api/texts",
+		"application/json",
+		strings.NewReader(`{"room":"lobby","senderId":"`+peerA+`","senderName":"666","targetPeerIds":["`+peerB+`"],"content":"hello"}`),
+	)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create text failed: err=%v resp=%v", err, resp)
+	}
+	var created struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	_ = resp.Body.Close()
+	waitForEvent(t, wsB, "item_added")
+
+	// Peer A renames to "张三" and Peer B renames to "李四"
+	if err := wsA.WriteJSON(map[string]any{"type": "rename", "payload": map[string]string{"displayName": "张三"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, wsA, "peer_updated")
+	waitForEvent(t, wsB, "peer_updated")
+
+	if err := wsB.WriteJSON(map[string]any{"type": "rename", "payload": map[string]string{"displayName": "李四"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, wsA, "peer_updated")
+	waitForEvent(t, wsB, "peer_updated")
+
+	// Lookup via pickup code and room listing must reflect BOTH updated names
+	codeResp, err := httpClient.Get(ts.URL + "/api/codes/" + created.Code)
+	if err != nil || codeResp.StatusCode != http.StatusOK {
+		t.Fatalf("lookup failed: err=%v resp=%v", err, codeResp)
+	}
+	var item struct {
+		SenderName      string   `json:"senderName"`
+		TargetPeerNames []string `json:"targetPeerNames"`
+	}
+	_ = json.NewDecoder(codeResp.Body).Decode(&item)
+	_ = codeResp.Body.Close()
+	if item.SenderName != "张三" || len(item.TargetPeerNames) != 1 || item.TargetPeerNames[0] != "李四" {
+		t.Fatalf("expected synced names sender=张三 target=[李四], got %+v", item)
+	}
+}
+

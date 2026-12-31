@@ -298,7 +298,7 @@ stateDiagram-v2
 
 | `type` | `payload` | 说明 |
 | :--- | :--- | :--- |
-| `rename` | `{"displayName": "我的 MacBook"}` | 修改当前设备显示昵称，服务端广播 `peer_updated` |
+| `rename` | `{"displayName": "我的 MacBook"}` | 修改当前设备显示昵称，服务端同步更新该 `peerId` 仍在有效期内的暂存条目 `senderName` / `targetPeerNames` 并广播 `peer_updated` |
 | `ping` | `{}` | 应用层心跳保活（服务端同时支持 RFC6455 Ping/Pong） |
 
 ### 8.2 服务端 -> 客户端消息
@@ -308,7 +308,7 @@ stateDiagram-v2
 | `welcome` | `{"self": PeerInfo, "peers": PeerInfo[], "items": TempItem[], "storage": {"used": number, "max": number}}` | 连接建立后的全量初始快照 |
 | `peer_joined` | `PeerInfo` | 有新设备加入当前房间 |
 | `peer_left` | `{"id": string}` | 有设备离开当前房间 |
-| `peer_updated` | `PeerInfo` | 有设备更新昵称 |
+| `peer_updated` | `PeerInfo` | 有设备更新昵称（前端同步刷新在线雷达、房间暂存栏及弹窗中对应设备的显示名称） |
 | `item_added` | `TempItem` | 房间新增公共暂存项，或收到定向投递的文件/文本 |
 | `item_updated` | `TempItem` | 暂存项下载计数更新 |
 | `item_removed` | `{"id": string, "reason": "expired" \| "burned" \| "deleted" \| "evicted"}` | 暂存项已被清理或销毁 |

@@ -108,6 +108,9 @@ func (c *Client) readPump() {
 				continue
 			}
 			updated := c.SetDisplayName(clean)
+			if cb := c.hub.getOnRename(); cb != nil {
+				cb(updated)
+			}
 			c.hub.BroadcastRoom(updated.Room, "peer_updated", updated, "")
 		}
 	}
@@ -146,6 +149,7 @@ type Hub struct {
 	rooms        map[string]map[string]*Client
 	peers        map[string]*Client
 	onDisconnect func(peer PeerInfo)
+	onRename     func(peer PeerInfo)
 }
 
 // NewHub initializes a new room and peer registry.
@@ -161,6 +165,20 @@ func (h *Hub) SetOnDisconnect(fn func(peer PeerInfo)) {
 	h.mu.Lock()
 	h.onDisconnect = fn
 	h.mu.Unlock()
+}
+
+// SetOnRename registers a callback fired when a peer updates its display name.
+func (h *Hub) SetOnRename(fn func(peer PeerInfo)) {
+	h.mu.Lock()
+	h.onRename = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) getOnRename() func(peer PeerInfo) {
+	h.mu.RLock()
+	fn := h.onRename
+	h.mu.RUnlock()
+	return fn
 }
 
 // Register creates and attaches a new WebSocket client to a room.

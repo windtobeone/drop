@@ -118,6 +118,9 @@ func New(cfg *config.Config) (*Server, error) {
 	h.SetOnDisconnect(func(peer hub.PeerInfo) {
 		pipes.CancelWaitingByPeer(peer.ID)
 	})
+	h.SetOnRename(func(peer hub.PeerInfo) {
+		store.UpdatePeerName(peer.ID, peer.DisplayName)
+	})
 
 	s.registerRoutes()
 	return s, nil

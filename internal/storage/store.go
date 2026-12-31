@@ -476,6 +476,43 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 	return &out, nil
 }
 
+// UpdatePeerName synchronizes the latest display name for all active temporary items
+// sent by or targeted to peerID.
+func (s *Store) UpdatePeerName(peerID, displayName string) int {
+	cleanID := strings.TrimSpace(peerID)
+	cleanName := strings.TrimSpace(displayName)
+	if cleanID == "" || cleanName == "" {
+		return 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	updated := 0
+	for _, e := range s.entries {
+		if e.deleted {
+			continue
+		}
+		changed := false
+		if e.item.SenderID == cleanID && e.item.SenderName != cleanName {
+			e.item.SenderName = cleanName
+			changed = true
+		}
+		if len(e.item.TargetPeerIDs) > 0 && len(e.item.TargetPeerNames) == len(e.item.TargetPeerIDs) {
+			for i, tid := range e.item.TargetPeerIDs {
+				if tid == cleanID && e.item.TargetPeerNames[i] != cleanName {
+					e.item.TargetPeerNames[i] = cleanName
+					changed = true
+				}
+			}
+		}
+		if changed {
+			updated++
+		}
+	}
+	return updated
+}
+
 // ListVisible returns all non-expired, non-deleted items visible to peerID in room, newest first.
 func (s *Store) ListVisible(room, peerID string) []TempItem {
 	now := time.Now().UTC()
