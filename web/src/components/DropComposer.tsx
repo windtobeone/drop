@@ -31,9 +31,11 @@ const TTL_OPTIONS = [
 
 const BURN_OPTIONS = [
   { label: '不限次下载', value: 0 },
-  { label: '阅后即焚 (1次)', value: 1 },
+  { label: '阅后即焚 (1 次)', value: 1 },
   { label: '3 次后销毁', value: 3 },
 ];
+
+const TEXT_HINT = '纯文本仅存内存不落盘，支持 Ctrl+Enter 快速发送，到期自动清理';
 
 export const DropComposer: React.FC<DropComposerProps> = ({
   maxFileSize,
@@ -48,10 +50,12 @@ export const DropComposer: React.FC<DropComposerProps> = ({
   const [tab, setTab] = useState<'file' | 'text'>('file');
   const [isDragging, setIsDragging] = useState(false);
   const [textDraft, setTextDraft] = useState('');
+  const [textError, setTextError] = useState('');
   const [sendingText, setSendingText] = useState(false);
   const [codeInput, setCodeInput] = useState('');
   const [searchingCode, setSearchingCode] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const handleFiles = (files: File[]) => {
     if (files.length > 0) {
@@ -59,13 +63,25 @@ export const DropComposer: React.FC<DropComposerProps> = ({
     }
   };
 
+  const validateText = (val: string): string => {
+    if (!val.trim()) return '请输入要发送的纯文本内容';
+    return '';
+  };
+
   const handleSubmitText = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!textDraft.trim() || sendingText) return;
+    const err = validateText(textDraft);
+    if (err) {
+      setTextError(err);
+      textAreaRef.current?.focus();
+      return;
+    }
+    if (sendingText) return;
     setSendingText(true);
     try {
       await onSendRoomText(textDraft);
       setTextDraft('');
+      setTextError('');
     } finally {
       setSendingText(false);
     }
@@ -85,63 +101,72 @@ export const DropComposer: React.FC<DropComposerProps> = ({
   };
 
   return (
-    <div className="glass-panel rounded-3xl p-4 sm:p-5">
-      {/* Top Bar: Mode Tabs + Pickup Code Input */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 mb-3.5">
-        <div className="inline-flex p-1 rounded-xl bg-slate-100/90 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700/80">
+    <section className="hig-card">
+      {/* Top Bar: HIG Segmented Tabs + Compact Pickup Code Lookup */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="hig-tabs-segmented" role="tablist" aria-label="投放内容类型">
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'file'}
             onClick={() => setTab('file')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
-              tab === 'file'
-                ? 'bg-white dark:bg-slate-900 text-brand-600 dark:text-brand-400 shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className="inline-flex items-center gap-1.5"
           >
             <FileUp className="w-3.5 h-3.5" />
-            投放文件
+            <span>投放文件</span>
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'text'}
             onClick={() => setTab('text')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
-              tab === 'text'
-                ? 'bg-white dark:bg-slate-900 text-brand-600 dark:text-brand-400 shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
+            className="inline-flex items-center gap-1.5"
           >
             <Type className="w-3.5 h-3.5" />
-            发送纯文本
+            <span>发送纯文本</span>
           </button>
         </div>
 
-        <form onSubmit={handleCodeSubmit} className="flex items-center gap-1.5">
+        <form onSubmit={handleCodeSubmit} className="flex items-center gap-2">
           <div className="relative">
-            <KeyRound className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <KeyRound className="w-3.5 h-3.5 text-text-tertiary absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={codeInput}
               onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
               placeholder="输入 6 位取件码"
+              aria-label="输入 6 位取件码"
               maxLength={8}
-              className="h-8 pl-8 pr-2.5 w-36 rounded-lg text-xs font-mono tracking-wider bg-slate-100/80 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-brand-500/40"
+              className="hig-input hig-mono pl-8 w-40 tracking-wider"
+              data-size="sm"
             />
           </div>
           <button
             type="submit"
-            disabled={!codeInput.trim() || searchingCode}
-            className="h-8 px-2.5 rounded-lg bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 disabled:opacity-40 text-white text-xs font-medium inline-flex items-center gap-1 transition-colors"
+            disabled={!codeInput.trim()}
+            aria-busy={searchingCode ? 'true' : undefined}
+            className="hig-btn"
+            data-variant="secondary"
+            data-size="sm"
           >
             <Search className="w-3.5 h-3.5" />
-            取件
+            查找取件
           </button>
         </form>
       </div>
 
-      {/* Main Composer Body */}
+      {/* Main Composer Area */}
       {tab === 'file' ? (
         <div
+          role="button"
+          tabIndex={0}
           onClick={() => inputRef.current?.click()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              inputRef.current?.click();
+            }
+          }}
           onDragOver={(e) => {
             e.preventDefault();
             e.dataTransfer.dropEffect = 'copy';
@@ -157,20 +182,15 @@ export const DropComposer: React.FC<DropComposerProps> = ({
             setIsDragging(false);
             handleFiles(Array.from(e.dataTransfer.files || []));
           }}
-          className={`rounded-2xl border-2 border-dashed px-4 py-6 text-center cursor-pointer transition-all ${
-            isDragging
-              ? 'border-brand-500 bg-brand-50/70 dark:bg-brand-500/15'
-              : 'border-slate-200 dark:border-slate-700/80 hover:border-brand-400 dark:hover:border-brand-500/60 bg-slate-50/60 dark:bg-slate-900/40'
-          }`}
+          data-drag-over={isDragging ? 'true' : undefined}
+          className="drop-zone px-4 py-6 text-center cursor-pointer"
         >
-          <div className="w-11 h-11 rounded-2xl bg-brand-500/10 text-brand-500 flex items-center justify-center mx-auto mb-2.5">
+          <div className="w-11 h-11 rounded-md bg-accent-subtle text-accent-text flex items-center justify-center mx-auto mb-2.5">
             <UploadCloud className="w-6 h-6" />
           </div>
-          <div className="text-sm font-medium text-slate-800 dark:text-slate-100">
-            拖拽文件到此处，或点击选择文件投放至当前房间
-          </div>
-          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            支持多文件并发、Ctrl+V 粘贴截图/文本
+          <div className="hig-card-title">拖拽文件到此处，或点击选择文件投放至当前房间</div>
+          <div className="hig-caption hig-tabular-nums mt-1">
+            支持多文件并发上传、Ctrl+V 粘贴截图或文本
             {maxFileSize > 0 ? ` · 单文件上限 ${formatBytes(maxFileSize)}` : ''}
           </div>
           <input
@@ -185,44 +205,78 @@ export const DropComposer: React.FC<DropComposerProps> = ({
           />
         </div>
       ) : (
-        <form onSubmit={handleSubmitText} className="space-y-2.5">
-          <textarea
-            rows={3}
-            value={textDraft}
-            onChange={(e) => setTextDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                void handleSubmitText();
-              }
-            }}
-            placeholder="粘贴要互传的文字、网址、命令或代码片段…（Ctrl+Enter 快速发送）"
-            className="w-full rounded-2xl p-3.5 text-sm bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700/80 focus:outline-none focus:ring-2 focus:ring-brand-500/40 resize-none"
-          />
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-slate-400">
-              纯文本仅存内存不落盘，到期自动销毁
-            </span>
+        <form onSubmit={handleSubmitText} noValidate>
+          <div className="hig-field">
+            <label htmlFor="roomTextInput" className="hig-label">
+              纯文本内容
+              <span className="hig-required" aria-hidden="true">
+                *
+              </span>
+            </label>
+            <textarea
+              ref={textAreaRef}
+              id="roomTextInput"
+              rows={3}
+              value={textDraft}
+              onChange={(e) => {
+                setTextDraft(e.target.value);
+                if (textError) setTextError(validateText(e.target.value));
+              }}
+              onBlur={() => {
+                if (textDraft.length > 0) setTextError(validateText(textDraft));
+              }}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  void handleSubmitText();
+                }
+              }}
+              aria-invalid={textError ? 'true' : undefined}
+              placeholder="粘贴要互传的文字、网址、命令或代码片段…"
+              className="hig-textarea"
+            />
+            <div className="hig-field-msg" data-error={textError ? 'true' : undefined}>
+              {textError || TEXT_HINT}
+            </div>
+          </div>
+
+          <div className="hig-actions">
             <button
               type="submit"
-              disabled={!textDraft.trim() || sendingText}
-              className="h-9 px-4 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+              aria-busy={sendingText ? 'true' : undefined}
+              className="hig-btn"
+              data-variant="primary"
+              data-size="md"
             >
-              <Send className="w-3.5 h-3.5" />
-              {sendingText ? '发送中…' : '发送到房间'}
+              <Send className="w-4 h-4" />
+              发送文本
+            </button>
+            <button
+              type="button"
+              disabled={!textDraft && !textError}
+              onClick={() => {
+                setTextDraft('');
+                setTextError('');
+              }}
+              className="hig-btn"
+              data-variant="secondary"
+              data-size="md"
+            >
+              清空输入
             </button>
           </div>
         </form>
       )}
 
-      {/* Auto-Cleanup Policy Row */}
-      <div className="mt-3.5 pt-3 border-t border-slate-200/70 dark:border-slate-800/80 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-        <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-          <Clock className="w-3.5 h-3.5 text-slate-400" />
-          <span>过期清理</span>
+      {/* Auto-Cleanup Policy Bar (Custom .hig-select controls) */}
+      <div className="mt-4 pt-3 border-t border-border-subtle flex flex-wrap items-center gap-x-4 gap-y-2">
+        <label className="inline-flex items-center gap-2 hig-caption text-text-primary">
+          <Clock className="w-3.5 h-3.5 text-text-tertiary shrink-0" />
+          <span className="whitespace-nowrap">过期清理</span>
           <select
             value={ttlSeconds}
             onChange={(e) => onChangeTtl(Number(e.target.value))}
-            className="h-7 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-medium focus:outline-none"
+            className="hig-select w-28 hig-tabular-nums"
+            data-size="sm"
           >
             {TTL_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
@@ -233,13 +287,14 @@ export const DropComposer: React.FC<DropComposerProps> = ({
         </label>
 
         {tab === 'file' && (
-          <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-            <Flame className="w-3.5 h-3.5 text-amber-500" />
-            <span>销毁策略</span>
+          <label className="inline-flex items-center gap-2 hig-caption text-text-primary">
+            <Flame className="w-3.5 h-3.5 text-warning-text shrink-0" />
+            <span className="whitespace-nowrap">销毁策略</span>
             <select
               value={maxDownloads}
               onChange={(e) => onChangeMaxDownloads(Number(e.target.value))}
-              className="h-7 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-medium focus:outline-none"
+              className="hig-select w-36 hig-tabular-nums"
+              data-size="sm"
             >
               {BURN_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -250,7 +305,6 @@ export const DropComposer: React.FC<DropComposerProps> = ({
           </label>
         )}
       </div>
-    </div>
+    </section>
   );
 };
-

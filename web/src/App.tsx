@@ -39,7 +39,8 @@ import {
   type TempUploadTask,
 } from './components/TransferModal';
 import { QrModal } from './components/QrModal';
-import { ToastStack, type ToastItem } from './components/ToastStack';
+import { ToastStack, type ActiveToast, type ToastVariant } from './components/ToastStack';
+import { HigTooltip } from './components/HigTooltip';
 
 const LS_NAME_KEY = 'drop.displayName';
 const LS_THEME_KEY = 'drop.theme';
@@ -106,6 +107,9 @@ export default function App() {
   const [uploadTasks, setUploadTasks] = useState<TempUploadTask[]>([]);
   const [textTargetPeer, setTextTargetPeer] = useState<PeerInfo | null>(null);
   const [pickupItem, setPickupItem] = useState<TempItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TempItem | null>(null);
+  const [deletingItem, setDeletingItem] = useState(false);
+
   const [qrState, setQrState] = useState<{
     open: boolean;
     title: string;
@@ -113,37 +117,53 @@ export default function App() {
     urls: string[];
     badge?: string;
   }>({ open: false, title: '', subtitle: '', urls: [] });
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // Strict single-slot HIG Toast state
+  const [activeToast, setActiveToast] = useState<ActiveToast | null>(null);
 
   const wsRef = useRef<DropWSClient | null>(null);
   const selfRef = useRef<PeerInfo | null>(null);
   const pendingPipeFilesRef = useRef<Map<string, File>>(new Map());
   const activePipeUploadRef = useRef<Map<string, PipeUploadHandle>>(new Map());
-  const toastIdRef = useRef(1);
+  const toastSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
 
   selfRef.current = self;
 
-  const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
-    const id = toastIdRef.current++;
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+  const notify = useCallback((message: string, variant: ToastVariant = 'info') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    toastSeqRef.current += 1;
+    setActiveToast({ seq: toastSeqRef.current, message, variant });
+    toastTimerRef.current = window.setTimeout(() => {
+      setActiveToast(null);
+      toastTimerRef.current = null;
+    }, 3000);
   }, []);
 
-  // Theme class sync
   useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Sync HIG data-theme attribute & Tailwind dark class (self-evident UI change -> no Toast)
+  useEffect(() => {
+    const themeValue = dark ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', themeValue);
     document.documentElement.classList.toggle('dark', dark);
-    window.localStorage.setItem(LS_THEME_KEY, dark ? 'dark' : 'light');
+    window.localStorage.setItem(LS_THEME_KEY, themeValue);
   }, [dark]);
 
-  // Persist transfer mode preference
   const handleChangeMode = useCallback((mode: TransferMode) => {
     setTransferMode(mode);
     window.localStorage.setItem(LS_MODE_KEY, mode);
   }, []);
 
-  // Fetch server config once
   useEffect(() => {
     fetchServerInfo()
       .then((cfg) => {
@@ -152,11 +172,10 @@ export default function App() {
         setTtlSeconds(cfg.defaultTtlSeconds || 1800);
       })
       .catch(() => {
-        notify('无法获取服务配置，请检查网络连接', 'error');
+        notify('无法获取服务配置，请检查局域网连接后刷新重试', 'destructive');
       });
   }, [notify]);
 
-  // Sync URL query param when room changes
   const handleChangeRoom = useCallback((nextRoom: string) => {
     const normalized = nextRoom.trim().toLowerCase() || 'lobby';
     setRoom(normalized);
@@ -169,68 +188,67 @@ export default function App() {
     window.history.replaceState({}, '', url.toString());
   }, []);
 
-  // Start pipe upload once server confirms receiver attached its HTTP download stream
-  const startPipePush = useCallback(
-    (pipeId: string, uploadUrl: string) => {
-      const file = pendingPipeFilesRef.current.get(pipeId);
-      if (!file) return;
+  const startPipePush = useCallback((pipeId: string, uploadUrl: string) => {
+    const file = pendingPipeFilesRef.current.get(pipeId);
+    if (!file) return;
 
-      const startedAt = performance.now();
+    const startedAt = performance.now();
+    setOutgoingPipe((prev) =>
+      prev && prev.id === pipeId ? { ...prev, status: 'streaming' } : prev
+    );
+
+    const handle = streamPipeUpload(uploadUrl, file, (loaded, total) => {
+      const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
+      const speedBps = loaded / elapsedSec;
       setOutgoingPipe((prev) =>
-        prev && prev.id === pipeId ? { ...prev, status: 'streaming' } : prev
+        prev && prev.id === pipeId
+          ? {
+              ...prev,
+              status: 'streaming',
+              bytesTransferred: loaded,
+              totalBytes: total || file.size,
+              speedBps,
+            }
+          : prev
       );
+    });
 
-      const handle = streamPipeUpload(uploadUrl, file, (loaded, total) => {
-        const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
-        const speedBps = loaded / elapsedSec;
+    activePipeUploadRef.current.set(pipeId, handle);
+    handle.promise
+      .then((res) => {
+        pendingPipeFilesRef.current.delete(pipeId);
+        activePipeUploadRef.current.delete(pipeId);
         setOutgoingPipe((prev) =>
           prev && prev.id === pipeId
             ? {
                 ...prev,
-                status: 'streaming',
-                bytesTransferred: loaded,
-                totalBytes: total || file.size,
-                speedBps,
+                status: 'completed',
+                bytesTransferred: res.bytesTransferred,
               }
             : prev
         );
-      });
-
-      activePipeUploadRef.current.set(pipeId, handle);
-      handle.promise
-        .then((res) => {
-          pendingPipeFilesRef.current.delete(pipeId);
-          activePipeUploadRef.current.delete(pipeId);
-          setOutgoingPipe((prev) =>
-            prev && prev.id === pipeId
-              ? {
-                  ...prev,
-                  status: 'completed',
-                  bytesTransferred: res.bytesTransferred,
-                }
-              : prev
-          );
-        })
-        .catch((err: Error) => {
-          pendingPipeFilesRef.current.delete(pipeId);
-          activePipeUploadRef.current.delete(pipeId);
-          setOutgoingPipe((prev) => {
-            if (!prev || prev.id !== pipeId) return prev;
-            if (prev.status === 'completed' || prev.status === 'rejected' || prev.status === 'cancelled') {
-              return prev;
-            }
-            return {
-              ...prev,
-              status: 'failed',
-              reason: err.message,
-            };
-          });
+      })
+      .catch((err: Error) => {
+        pendingPipeFilesRef.current.delete(pipeId);
+        activePipeUploadRef.current.delete(pipeId);
+        setOutgoingPipe((prev) => {
+          if (!prev || prev.id !== pipeId) return prev;
+          if (
+            prev.status === 'completed' ||
+            prev.status === 'rejected' ||
+            prev.status === 'cancelled'
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            status: 'failed',
+            reason: err.message,
+          };
         });
-    },
-    []
-  );
+      });
+  }, []);
 
-  // Establish WebSocket connection for the active room
   useEffect(() => {
     const savedName = window.localStorage.getItem(LS_NAME_KEY) || '';
     const deviceType = detectLocalDeviceType();
@@ -277,7 +295,7 @@ export default function App() {
             if (item.senderId !== selfRef.current?.id) {
               const prefix = item.targetPeerId ? '收到定向发送的' : '房间收到新的';
               notify(
-                `${prefix}${item.kind === 'text' ? '文本' : `文件「${item.name}」`}`,
+                `${prefix}${item.kind === 'text' ? '纯文本' : `文件“${item.name}”`}`,
                 'info'
               );
             }
@@ -294,7 +312,7 @@ export default function App() {
             if (reason === 'burned') {
               notify('文件已达下载次数上限并自动销毁', 'info');
             } else if (reason === 'evicted') {
-              notify('暂存配额已满，系统已自动清理最旧的临时文件', 'info');
+              notify('暂存配额已满，系统已自动清理最早的文件', 'info');
             }
             break;
           }
@@ -360,7 +378,7 @@ export default function App() {
                 ? { ...prev, status: 'completed', bytesTransferred: ev.bytesTransferred }
                 : prev
             );
-            notify('零落盘直通传输完成', 'success');
+            notify('零落盘直通传输已完成', 'success');
             break;
           }
           case 'pipe_rejected': {
@@ -371,7 +389,7 @@ export default function App() {
                 ? { ...prev, status: 'rejected', reason: ev.reason }
                 : prev
             );
-            notify(ev.reason || '对方拒绝了传输', 'info');
+            notify(ev.reason || '对方拒绝了直通传输', 'info');
             break;
           }
           case 'pipe_closed': {
@@ -409,18 +427,17 @@ export default function App() {
     (name: string) => {
       window.localStorage.setItem(LS_NAME_KEY, name);
       wsRef.current?.rename(name);
-      notify(`设备昵称已更新为「${name}」`, 'success');
+      notify(`设备昵称已更新为“${name}”`, 'success');
     },
     [notify]
   );
 
-  // Upload one or more files in temporary storage mode
   const enqueueTempUploads = useCallback(
     (files: File[], targetPeer?: PeerInfo) => {
       const currentSelf = selfRef.current;
       files.forEach((file) => {
         if (info && info.maxFileSize > 0 && file.size > info.maxFileSize) {
-          notify(`「${file.name}」超过单文件上限`, 'error');
+          notify(`无法上传“${file.name}”：超过单文件大小上限`, 'destructive');
           return;
         }
         const taskId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -464,21 +481,20 @@ export default function App() {
             setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
             notify(
               targetPeer
-                ? `已发送「${item.name}」给 ${targetPeer.displayName}`
-                : `已投放「${item.name}」（取件码 ${item.code}）`,
+                ? `已发送“${item.name}”给 ${targetPeer.displayName}`
+                : `已投放“${item.name}”（取件码 #${item.code}）`,
               'success'
             );
           })
           .catch((err: Error) => {
             setUploadTasks((prev) => prev.filter((t) => t.id !== taskId));
-            notify(err.message, 'error');
+            notify(err.message, 'destructive');
           });
       });
     },
     [info, room, ttlSeconds, maxDownloads, notify]
   );
 
-  // Directed send from PeerRadar: chooses zero-disk pipe or temp mode based on toggle
   const handleSendFilesToPeer = useCallback(
     async (peer: PeerInfo, files: File[]) => {
       if (files.length === 0) return;
@@ -488,16 +504,15 @@ export default function App() {
         return;
       }
 
-      // Zero-disk pipe mode handles 1 stream at a time; gracefully fall back to temp mode for multi-file drop
       if (files.length > 1) {
-        notify('多文件批量定向发送已自动切换为临时暂存模式', 'info');
+        notify('多文件批量发送已自动切换为临时暂存模式', 'info');
         enqueueTempUploads(files, peer);
         return;
       }
 
       const file = files[0];
       if (info && info.maxFileSize > 0 && file.size > info.maxFileSize) {
-        notify(`「${file.name}」超过单文件上限`, 'error');
+        notify(`无法发送“${file.name}”：超过单文件大小上限`, 'destructive');
         return;
       }
       if (
@@ -506,13 +521,13 @@ export default function App() {
           outgoingPipe.status === 'waiting_upload' ||
           outgoingPipe.status === 'streaming')
       ) {
-        notify('当前已有一个正在进行的直通任务，请等待完成或取消后再发起', 'error');
+        notify('当前已有正在进行的直通任务，请完成后再发起新传输', 'destructive');
         return;
       }
 
       const currentSelf = selfRef.current;
       if (!currentSelf) {
-        notify('尚未连接到局域网房间，请稍后重试', 'error');
+        notify('尚未连接到局域网房间，请稍后重试', 'destructive');
         return;
       }
 
@@ -537,9 +552,8 @@ export default function App() {
           totalBytes: file.size,
           speedBps: 0,
         });
-        notify(`已向 ${peer.displayName} 发起零落盘直通邀请`, 'info');
       } catch (err) {
-        notify((err as Error).message, 'error');
+        notify((err as Error).message, 'destructive');
       }
     },
     [transferMode, enqueueTempUploads, info, outgoingPipe, room, notify]
@@ -559,17 +573,16 @@ export default function App() {
         });
         setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
         notify(
-          targetPeer ? `已发送文本给 ${targetPeer.displayName}` : '文本已发送到房间暂存栏',
+          targetPeer ? `已发送纯文本给 ${targetPeer.displayName}` : '纯文本已发送到房间暂存栏',
           'success'
         );
       } catch (err) {
-        notify((err as Error).message, 'error');
+        notify((err as Error).message, 'destructive');
       }
     },
     [room, ttlSeconds, notify]
   );
 
-  // Global Ctrl+V paste support (images/files or plain text when not focused in inputs)
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -601,14 +614,18 @@ export default function App() {
     return () => window.removeEventListener('paste', onPaste);
   }, [enqueueTempUploads, handleSendText]);
 
-  const handleDeleteItem = useCallback(
+  const handleConfirmDelete = useCallback(
     async (item: TempItem) => {
+      setDeletingItem(true);
       try {
         await deleteTempItem(item.id, room);
         setItems((prev) => prev.filter((x) => x.id !== item.id));
-        notify('已立即销毁', 'success');
+        setDeleteTarget(null);
+        notify('暂存条目已销毁', 'success');
       } catch (err) {
-        notify((err as Error).message, 'error');
+        notify((err as Error).message, 'destructive');
+      } finally {
+        setDeletingItem(false);
       }
     },
     [room, notify]
@@ -620,7 +637,7 @@ export default function App() {
         const found = await lookupByCode(code);
         setPickupItem(found);
       } catch (err) {
-        notify((err as Error).message, 'error');
+        notify((err as Error).message, 'destructive');
       }
     },
     [notify]
@@ -640,7 +657,7 @@ export default function App() {
       try {
         await rejectPipeOffer(task.id, selfRef.current?.id || '');
       } catch (err) {
-        notify((err as Error).message, 'error');
+        notify((err as Error).message, 'destructive');
       }
     },
     [notify]
@@ -689,7 +706,7 @@ export default function App() {
       );
       setQrState({
         open: true,
-        title: `扫码直接下载`,
+        title: '扫码直接下载',
         subtitle: item.name,
         urls,
         badge: `取件码 ${item.code}`,
@@ -699,7 +716,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col bg-bg-canvas text-text-primary">
       <HeaderBar
         room={room}
         defaultRoom={info?.defaultRoom || 'lobby'}
@@ -713,10 +730,9 @@ export default function App() {
         onNotify={notify}
       />
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-7">
+      <main className="hig-main mx-auto">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-          {/* Left: PairDrop-style Peer Radar */}
-          <div className="lg:col-span-6 flex flex-col">
+          <div className="lg:col-span-6 flex flex-col min-w-0">
             <PeerRadar
               self={self}
               peers={peers}
@@ -729,8 +745,7 @@ export default function App() {
             />
           </div>
 
-          {/* Right: Room Public Composer & Auto-Expiring Feed */}
-          <div className="lg:col-span-6 flex flex-col gap-5">
+          <div className="lg:col-span-6 flex flex-col gap-5 min-w-0">
             <DropComposer
               maxFileSize={info?.maxFileSize ?? 5 * 1024 * 1024 * 1024}
               ttlSeconds={ttlSeconds}
@@ -745,7 +760,7 @@ export default function App() {
             <RoomFeed
               items={items}
               selfId={self?.id || ''}
-              onDelete={(item) => void handleDeleteItem(item)}
+              onRequestDelete={setDeleteTarget}
               onShowItemQr={openItemQr}
               onNotify={notify}
             />
@@ -753,8 +768,8 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="py-4 text-center text-[11px] text-slate-400 dark:text-slate-500">
-        Drop v{info?.version || '1.0.0'} · HTTP/HTTPS 全兼容 · 双模式局域网临时传输（零落盘直通 + 自动清理暂存）
+      <footer className="py-4 text-center hig-caption">
+        Drop v{info?.version || '1.0.0'} · HTTP / HTTPS 全兼容 · 零落盘直通与自动清理暂存
       </footer>
 
       <TransferModal
@@ -763,6 +778,8 @@ export default function App() {
         uploadTasks={uploadTasks}
         textTargetPeer={textTargetPeer}
         pickupItem={pickupItem}
+        deleteTarget={deleteTarget}
+        deletingItem={deletingItem}
         onAcceptPipe={handleAcceptPipe}
         onRejectPipe={(task) => void handleRejectPipe(task)}
         onCancelPipe={(task) => void handleCancelPipe(task)}
@@ -775,9 +792,16 @@ export default function App() {
         onClosePickup={() => setPickupItem(null)}
         onCopyText={(content) => {
           void copyTextSafe(content).then((ok) =>
-            notify(ok ? '文本已复制' : '复制失败', ok ? 'success' : 'error')
+            notify(
+              ok ? '已复制文本内容' : '无法写入剪贴板，请手动复制',
+              ok ? 'success' : 'destructive'
+            )
           );
         }}
+        onCancelDelete={() => {
+          if (!deletingItem) setDeleteTarget(null);
+        }}
+        onConfirmDelete={handleConfirmDelete}
       />
 
       <QrModal
@@ -786,11 +810,13 @@ export default function App() {
         subtitle={qrState.subtitle}
         urls={qrState.urls}
         badge={qrState.badge}
+        dark={dark}
         onClose={() => setQrState((prev) => ({ ...prev, open: false }))}
         onNotify={notify}
       />
 
-      <ToastStack toasts={toasts} />
+      <ToastStack toast={activeToast} />
+      <HigTooltip />
     </div>
   );
 }

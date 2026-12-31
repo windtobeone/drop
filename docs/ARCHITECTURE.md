@@ -305,7 +305,31 @@ stateDiagram-v2
 
 ---
 
-## 9. 安全与边界防护设计
+## 9. 前端视觉与交互规范（Web Admin HIG 方案 B 适配）
+
+前端基于 **Tailwind CSS + Web Admin HIG 标准样式基线**（对应 `web-admin-hig` 第三方组件库适配规范 **方案 B**）实现统一的苹果高通透企业蓝视觉与零抖动交互体验：
+
+1. **Design Tokens 与三层表面纪律**：
+   - 项目在 `web/tokens/` 目录统一内嵌官方 `hig-tokens.css`、`hig-base.css`、`hig-components.css` 与 `hig-tailwind.preset.js`，并在 `web/tailwind.config.js` 中挂载 `higPreset`。
+   - **0 硬编码色值**：源码中禁止任何 `#hex` / `rgb()` / `rgba()` 以及 Tailwind 默认任意色阶（`slate-*`、`blue-*` 等），全部使用 `--hig-*` 语义 Token（主色 `#2B7DE9` / Dark `#66AEFF`）。
+   - **三层表面**：画布 `bg-bg-canvas`（`#F5F5F7` / Dark `#0B0C0E`）、主卡片 `.hig-card`（`bg-bg-surface`，`12px` 圆角）、内嵌子块 `.hig-card-subtle`（`bg-bg-subtle`，`8px` 圆角，禁止白卡套白卡）；毛玻璃 `.hig-glass` 仅用于 Sticky Header（`.hig-header`）、悬浮进度条与 Toast。
+   - **主题切换**：同步维护 `:root[data-theme="light"|"dark"]` 与 `.dark` 类，自动激活 `color-scheme` 与 `--hig-select-chevron` 矢量箭头适配。
+2. **现代舒适型控件、排版与数字对齐**：
+   - 按钮、输入框、下拉框统一使用 `.hig-btn` / `.hig-input` / `.hig-select` / `.hig-textarea`，严格锁定 `sm: 30px` / `md: 36px` / `lg: 42px` 三档等高；分段切换统一使用 `.hig-tabs-segmented`；非交互状态标签统一使用 `.hig-badge`。
+   - 字体严格使用 HIG 西文优先系统字体栈与 6 档标准字号角色；容量、速率、进度百分比、倒计时、计数统一启用 `.hig-tabular-nums`。
+3. **全局左对齐、动词+宾语微文案与 Plan B 破坏性弹窗**：
+   - 所有表单、普通 Modal 底栏及卡片操作区按钮统一左对齐，顺序为 `[主操作 Primary] [次要/取消 Secondary]`，同视觉分组最多 1 个 `Primary` 按钮；所有按钮文案采用“动词 + 宾语”（严禁“确定/确认/提交/OK”）。
+   - 销毁暂存文件/文本等不可逆高危操作必须通过 Plan B 确认弹窗（`data-variant="alert-destructive"`）：底部左对齐且顺序反转为 `[取消 (secondary)] [确认销毁 (destructive)]`，打开时初始焦点强制锁定在 `[取消]`，点击遮罩不自动关闭。
+4. **弹窗滚动锁、焦点陷阱、零 CLS 表单与单例 Toast**：
+   - 统一封装 `HigDialog`：严禁修改 `html`/`body` 的 `overflow: hidden`（保护 Sticky Header 零位移），采用 `.hig-dialog-body` `overscroll-behavior: contain` + 事件级 `wheel`/`touchmove` 拦截 + `Tab`/`Shift+Tab` 焦点陷阱 + 关闭归还焦点。
+   - 表单字段统一顶部 `.hig-label` + 固定 `20px` 高度 `.hig-field-msg` 占位槽（Hint/Error 原地切换，`onBlur` 首报 + `onChange` 实时消错），报错零跳动。
+   - Toast 严格执行全局单例原地顶替（`.hig-toast-region` + `.hig-toast` + `data-updating`，最多 1 条、3000ms 自动消隐），且绝不对主题切换、Tab 切换等即时 UI 变更弹多余 Toast。
+   - 所有纯图标按钮接入即时深色胶囊 `HigTooltip`（`[data-tooltip]` + `aria-label`，视口定位防裁剪）。
+   - 房间暂存栏支持内容筛选并严格区分“初始无数据空状态”与“筛选无结果空状态（含一键清空筛选条件）”。
+
+---
+
+## 10. 安全与边界防护设计
 
 1. **防路径穿越与文件名净化**：服务端永远以内部随机 ID 命名磁盘文件，不直接使用用户上传文件名作为路径；响应头 `Content-Disposition` 严格过滤控制字符、换行符与路径分隔符，并提供 RFC 5987 `filename*=UTF-8''...` 编码支持中文文件名。
 2. **安全下载头**：所有下载接口强制设置 `X-Content-Type-Options: nosniff`、`Content-Disposition: attachment`、`Cache-Control: no-store`，防止内网 HTML/SVG XSS 执行。
@@ -315,7 +339,7 @@ stateDiagram-v2
 
 ---
 
-## 10. 部署方案契约
+## 11. 部署方案契约
 
 ### 10.1 Docker 部署
 - 多阶段 `Dockerfile`：

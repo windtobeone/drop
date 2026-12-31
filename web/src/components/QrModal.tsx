@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { Check, Copy, X } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import { copyTextSafe } from '../lib/clipboard';
+import type { ToastVariant } from './ToastStack';
+import { HigDialog } from './HigDialog';
 
 interface QrModalProps {
   open: boolean;
@@ -9,8 +11,15 @@ interface QrModalProps {
   subtitle: string;
   urls: string[];
   badge?: string;
+  dark: boolean;
   onClose: () => void;
-  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  onNotify: (msg: string, variant?: ToastVariant) => void;
+}
+
+function readTokenColor(tokenName: string, fallbackVar: string): string {
+  const styles = window.getComputedStyle(document.documentElement);
+  const val = styles.getPropertyValue(tokenName).trim();
+  return val || styles.getPropertyValue(fallbackVar).trim();
 }
 
 export const QrModal: React.FC<QrModalProps> = ({
@@ -19,6 +28,7 @@ export const QrModal: React.FC<QrModalProps> = ({
   subtitle,
   urls,
   badge,
+  dark,
   onClose,
   onNotify,
 }) => {
@@ -35,10 +45,14 @@ export const QrModal: React.FC<QrModalProps> = ({
   useEffect(() => {
     if (!open || !activeUrl) return;
     let alive = true;
+    // Resolve QR dark/light colors dynamically from HIG semantic CSS variables (zero hardcoded hex)
+    const darkColor = readTokenColor('--hig-text-primary', '--hig-tooltip-bg');
+    const lightColor = readTokenColor('--hig-bg-surface', '--hig-bg-elevated');
+
     QRCode.toDataURL(activeUrl, {
-      width: 260,
+      width: 240,
       margin: 2,
-      color: { dark: '#0f172a', light: '#ffffff' },
+      color: { dark: darkColor, light: lightColor },
     })
       .then((img) => {
         if (alive) setDataUrl(img);
@@ -49,58 +63,66 @@ export const QrModal: React.FC<QrModalProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, activeUrl]);
-
-  if (!open) return null;
+  }, [open, activeUrl, dark]);
 
   const handleCopy = async () => {
     if (!activeUrl) return;
     const ok = await copyTextSafe(activeUrl);
     if (ok) {
       setCopied(true);
-      onNotify('链接已复制', 'success');
+      onNotify('已复制访问链接', 'success');
       window.setTimeout(() => setCopied(false), 1600);
     } else {
-      onNotify('复制失败，请长按链接手动复制', 'error');
+      onNotify('无法写入剪贴板，请手动复制下方链接', 'destructive');
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/45 backdrop-blur-sm"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-sm rounded-3xl glass-panel p-6 animate-float-in text-center"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-start justify-between text-left mb-4">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-white">{title}</h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{subtitle}</p>
-          </div>
+    <HigDialog
+      open={open}
+      title={title}
+      subtitle={subtitle}
+      size="sm"
+      closeOnBackdrop={true}
+      onClose={onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="hig-btn"
+            data-variant="primary"
+            data-size="md"
+          >
+            {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+            复制链接
+          </button>
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-400"
+            className="hig-btn"
+            data-variant="secondary"
+            data-size="md"
           >
-            <X className="w-4 h-4" />
+            关闭窗口
           </button>
-        </div>
-
-        <div className="inline-flex p-3 rounded-2xl bg-white shadow-inner border border-slate-200/80">
+        </>
+      }
+    >
+      <div className="flex flex-col items-center text-center">
+        <div className="inline-flex p-3 rounded-lg bg-bg-surface border border-border-subtle shadow-xs">
           {dataUrl ? (
-            <img src={dataUrl} alt="QR Code" className="w-52 h-52 rounded-lg" />
+            <img src={dataUrl} alt="二维码" className="w-52 h-52 rounded-sm" />
           ) : (
-            <div className="w-52 h-52 flex items-center justify-center text-xs text-slate-400">
-              生成中…
+            <div className="w-52 h-52 flex items-center justify-center hig-caption">
+              生成二维码中…
             </div>
           )}
         </div>
 
         {badge && (
           <div className="mt-3">
-            <span className="inline-block px-3 py-1 rounded-full font-mono text-sm font-bold tracking-widest bg-brand-50 dark:bg-brand-500/15 text-brand-600 dark:text-brand-300">
+            <span className="hig-badge hig-mono" data-variant="accent">
               {badge}
             </span>
           </div>
@@ -113,11 +135,9 @@ export const QrModal: React.FC<QrModalProps> = ({
                 key={u}
                 type="button"
                 onClick={() => setSelectedIdx(idx)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-mono transition-colors ${
-                  idx === selectedIdx
-                    ? 'bg-brand-500 text-white'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
+                className="hig-btn hig-mono"
+                data-variant={idx === selectedIdx ? 'primary' : 'secondary'}
+                data-size="sm"
               >
                 {u.replace(/^https?:\/\//, '')}
               </button>
@@ -125,21 +145,11 @@ export const QrModal: React.FC<QrModalProps> = ({
           </div>
         )}
 
-        <div className="mt-4 flex items-center gap-2 rounded-xl bg-slate-100/90 dark:bg-slate-800/80 px-3 py-2 text-left">
-          <span className="flex-1 text-xs font-mono text-slate-700 dark:text-slate-200 truncate">
-            {activeUrl}
-          </span>
-          <button
-            type="button"
-            onClick={() => void handleCopy()}
-            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-brand-600"
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-            复制
-          </button>
+        <div className="mt-4 w-full hig-card-subtle text-left">
+          <div className="hig-caption mb-1">当前地址</div>
+          <div className="hig-mono text-text-primary break-all">{activeUrl}</div>
         </div>
       </div>
-    </div>
+    </HigDialog>
   );
 };
-

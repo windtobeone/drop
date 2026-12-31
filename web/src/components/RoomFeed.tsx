@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Clock,
@@ -12,21 +12,22 @@ import {
   FileImage,
   FileText,
   FileVideo,
-  Flame,
   Inbox,
   QrCode,
+  Search,
   Trash2,
 } from 'lucide-react';
 import type { TempItem } from '../types/api';
+import type { ToastVariant } from './ToastStack';
 import { copyTextSafe } from '../lib/clipboard';
 import { extractFirstHttpUrl, formatBytes, formatCountdown } from '../lib/format';
 
 interface RoomFeedProps {
   items: TempItem[];
   selfId: string;
-  onDelete: (item: TempItem) => void;
+  onRequestDelete: (item: TempItem) => void;
   onShowItemQr: (item: TempItem) => void;
-  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  onNotify: (msg: string, variant?: ToastVariant) => void;
 }
 
 function renderFileIcon(item: TempItem) {
@@ -54,59 +55,153 @@ function renderFileIcon(item: TempItem) {
 export const RoomFeed: React.FC<RoomFeedProps> = ({
   items,
   selfId,
-  onDelete,
+  onRequestDelete,
   onShowItemQr,
   onNotify,
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedTextIds, setExpandedTextIds] = useState<Record<string, boolean>>({});
+  const [kindFilter, setKindFilter] = useState<'all' | 'file' | 'text'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
+  const hasActiveFilter = kindFilter !== 'all' || searchQuery.trim() !== '';
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (kindFilter !== 'all' && item.kind !== kindFilter) return false;
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.code.toLowerCase().includes(q) ||
+        item.senderName.toLowerCase().includes(q) ||
+        (item.kind === 'text' && item.textContent.toLowerCase().includes(q))
+      );
+    });
+  }, [items, kindFilter, searchQuery]);
+
   const handleCopy = async (id: string, value: string, label: string) => {
     const ok = await copyTextSafe(value);
     if (ok) {
       setCopiedId(id);
-      onNotify(`${label}已复制`, 'success');
+      onNotify(`已复制${label}`, 'success');
       window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
     } else {
-      onNotify('复制失败，请手动选中复制', 'error');
+      onNotify('无法写入剪贴板，请手动选中复制', 'destructive');
     }
   };
 
+  const resetFilters = () => {
+    setKindFilter('all');
+    setSearchQuery('');
+  };
+
   return (
-    <section className="glass-panel rounded-3xl p-4 sm:p-5 flex-1 flex flex-col min-h-[260px]">
-      <div className="flex items-center justify-between mb-3">
+    <section className="hig-card flex-1 flex flex-col min-h-[280px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
-          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-            房间暂存栏
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <h2 className="hig-section-title">房间暂存栏</h2>
+          <p className="hig-caption mt-0.5">
             发完即可关闭页面，到期或领完后自动清理不留存
           </p>
         </div>
-        <span className="text-xs font-medium px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-          {items.length} 项
-        </span>
+        <span className="hig-badge hig-tabular-nums">共 {items.length} 项</span>
       </div>
 
-      {items.length === 0 ? (
-        <div className="flex-1 flex flex-col items-center justify-center py-10 text-center text-slate-400 dark:text-slate-500">
-          <Inbox className="w-10 h-10 mb-2 opacity-60" />
-          <div className="text-sm font-medium text-slate-600 dark:text-slate-400">
-            当前房间暂无暂存内容
+      {/* Filter Bar (shown whenever room has items or active filter) */}
+      {(items.length > 0 || hasActiveFilter) && (
+        <div className="hig-filter-bar mb-3">
+          <div className="hig-filter-group">
+            <div className="hig-tabs-segmented" role="tablist" aria-label="按类型筛选暂存">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kindFilter === 'all'}
+                onClick={() => setKindFilter('all')}
+              >
+                全部
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kindFilter === 'file'}
+                onClick={() => setKindFilter('file')}
+              >
+                文件
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kindFilter === 'text'}
+                onClick={() => setKindFilter('text')}
+              >
+                文本
+              </button>
+            </div>
+
+            <div className="relative flex-1 min-w-[160px] max-w-[240px]">
+              <Search className="w-3.5 h-3.5 text-text-tertiary absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="筛选名称、取件码或发送者"
+                aria-label="筛选暂存内容"
+                className="hig-input pl-8"
+                data-size="sm"
+              />
+            </div>
+
+            {hasActiveFilter && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="hig-btn"
+                data-variant="ghost"
+                data-size="sm"
+              >
+                清空筛选
+              </button>
+            )}
           </div>
-          <div className="text-xs mt-1">
+        </div>
+      )}
+
+      {/* Empty State Dichotomy: Initial Empty vs Filtered Empty */}
+      {items.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center py-10 text-center">
+          <Inbox className="w-9 h-9 text-text-tertiary mb-2" />
+          <div className="hig-card-title text-text-secondary">当前房间暂无暂存内容</div>
+          <p className="hig-caption mt-1">
             拖拽文件或发送文本后，所有同房间设备会实时同步显示
+          </p>
+        </div>
+      ) : filteredItems.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center py-10 text-center">
+          <Search className="w-9 h-9 text-text-tertiary mb-2" />
+          <div className="hig-card-title text-text-secondary">未找到匹配的暂存内容</div>
+          <p className="hig-caption mt-1">请调整筛选关键字或重置类型筛选</p>
+          <div className="mt-3">
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="hig-btn"
+              data-variant="secondary"
+              data-size="sm"
+            >
+              清空筛选条件
+            </button>
           </div>
         </div>
       ) : (
-        <div className="space-y-2.5 overflow-y-auto subtle-scroll max-h-[460px] pr-1">
-          {items.map((item) => {
+        <div className="space-y-3 overflow-y-auto max-h-[460px] pr-1">
+          {filteredItems.map((item) => {
             const isTargetedToMe = Boolean(item.targetPeerId && item.targetPeerId === selfId);
             const isTargetedByMe = Boolean(item.targetPeerId && item.senderId === selfId);
             const isBurn = item.kind === 'file' && item.maxDownloads > 0;
@@ -116,50 +211,38 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
             return (
               <article
                 key={item.id}
-                className={`rounded-2xl p-3.5 border transition-colors animate-float-in ${
-                  isTargetedToMe
-                    ? 'border-brand-300 dark:border-brand-500/40 bg-brand-50/40 dark:bg-brand-500/10'
-                    : 'border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-900/65'
-                }`}
+                data-targeted={isTargetedToMe ? 'true' : undefined}
+                className="drop-feed-item p-3.5 animate-float-in"
               >
                 <div className="flex items-start gap-3">
-                  <div
-                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                      item.kind === 'text'
-                        ? 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'
-                        : 'bg-brand-500/10 text-brand-600 dark:text-brand-400'
-                    }`}
-                  >
+                  <div className="w-10 h-10 rounded-md bg-accent-subtle text-accent-text flex items-center justify-center shrink-0">
                     {renderFileIcon(item)}
                   </div>
 
                   <div className="flex-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate max-w-full">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="hig-card-title truncate max-w-full">
                         {item.kind === 'file' ? item.name : '文本片段'}
                       </h3>
                       {isTargetedToMe && (
-                        <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-brand-500 text-white">
+                        <span className="hig-badge" data-variant="accent">
                           定向给你
                         </span>
                       )}
                       {isTargetedByMe && !isTargetedToMe && (
-                        <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200">
-                          已定向发送
-                        </span>
+                        <span className="hig-badge">定向发送</span>
                       )}
                       {isBurn && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                          <Flame className="w-2.5 h-2.5" />
-                          {item.downloadCount}/{item.maxDownloads} 次后销毁
+                        <span className="hig-badge hig-tabular-nums" data-variant="warning">
+                          阅后即焚 {item.downloadCount}/{item.maxDownloads}
                         </span>
                       )}
                     </div>
 
                     {item.kind === 'text' && (
-                      <div className="mt-1.5">
+                      <div className="mt-2">
                         <pre
-                          className={`whitespace-pre-wrap break-words font-sans text-xs text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/80 rounded-xl p-2.5 ${
+                          className={`whitespace-pre-wrap break-words font-sans hig-caption text-text-primary drop-text-preview p-2.5 ${
                             isExpanded ? '' : 'line-clamp-4'
                           }`}
                         >
@@ -174,15 +257,17 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                                 [item.id]: !prev[item.id],
                               }))
                             }
-                            className="text-[11px] text-brand-600 dark:text-brand-400 mt-1 hover:underline"
+                            className="hig-btn mt-1"
+                            data-variant="ghost"
+                            data-size="sm"
                           >
-                            {isExpanded ? '收起内容' : '展开全部'}
+                            {isExpanded ? '收起文本' : '展开全部文本'}
                           </button>
                         )}
                       </div>
                     )}
 
-                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 hig-caption hig-tabular-nums">
                       <span>来自 {item.senderName}</span>
                       {item.kind === 'file' && <span>{formatBytes(item.size)}</span>}
                       {item.kind === 'file' && !isBurn && item.downloadCount > 0 && (
@@ -191,8 +276,8 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleCopy(`code_${item.id}`, item.code, '取件码')}
-                        title="点击复制取件码"
-                        className="font-mono font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded hover:bg-brand-50 dark:hover:bg-brand-500/20 hover:text-brand-600 transition-colors"
+                        data-tooltip="点击复制取件码"
+                        className="hig-mono text-accent-text hover:underline bg-transparent border-0 p-0 cursor-pointer"
                       >
                         #{item.code}
                       </button>
@@ -204,38 +289,44 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                   </div>
                 </div>
 
-                {/* Action Row */}
-                <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-end gap-2">
+                {/* Left-aligned HIG Action Group (Verb + Object) */}
+                <div className="hig-actions mt-3 pt-2.5 border-t border-border-subtle">
                   {item.kind === 'file' ? (
                     <>
                       <a
                         href={item.downloadUrl}
                         download={item.name}
-                        className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-medium transition-colors"
+                        className="hig-btn"
+                        data-variant="secondary"
+                        data-size="sm"
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        下载
+                        <Download className="w-3.5 h-3.5 text-accent-text" />
+                        下载文件
                       </a>
                       <button
                         type="button"
                         onClick={() => onShowItemQr(item)}
-                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition-colors"
+                        className="hig-btn"
+                        data-variant="ghost"
+                        data-size="sm"
                       >
                         <QrCode className="w-3.5 h-3.5" />
-                        扫码下
+                        扫码下载
                       </button>
                     </>
                   ) : (
                     <>
                       <button
                         type="button"
-                        onClick={() => void handleCopy(item.id, item.textContent, '文本')}
-                        className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-medium transition-colors"
+                        onClick={() => void handleCopy(item.id, item.textContent, '文本内容')}
+                        className="hig-btn"
+                        data-variant="secondary"
+                        data-size="sm"
                       >
                         {copiedId === item.id ? (
-                          <Check className="w-3.5 h-3.5" />
+                          <Check className="w-3.5 h-3.5 text-success-text" />
                         ) : (
-                          <Copy className="w-3.5 h-3.5" />
+                          <Copy className="w-3.5 h-3.5 text-accent-text" />
                         )}
                         复制文本
                       </button>
@@ -244,7 +335,9 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                           href={urlInText}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition-colors"
+                          className="hig-btn"
+                          data-variant="ghost"
+                          data-size="sm"
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
                           打开链接
@@ -255,12 +348,13 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => onDelete(item)}
-                    title="立即销毁此项"
-                    className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-xs transition-colors"
+                    onClick={() => onRequestDelete(item)}
+                    className="hig-btn text-destructive-text"
+                    data-variant="ghost"
+                    data-size="sm"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    销毁
+                    销毁条目
                   </button>
                 </div>
               </article>
@@ -271,4 +365,3 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
     </section>
   );
 };
-

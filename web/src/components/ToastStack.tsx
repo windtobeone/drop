@@ -1,35 +1,50 @@
-import React from 'react';
-import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
+import React, { useEffect, useRef } from 'react';
 
-export interface ToastItem {
-  id: number;
+export type ToastVariant = 'success' | 'info' | 'destructive';
+
+export interface ActiveToast {
+  seq: number;
   message: string;
-  tone: 'info' | 'success' | 'error';
+  variant: ToastVariant;
 }
 
-export const ToastStack: React.FC<{ toasts: ToastItem[] }> = ({ toasts }) => {
-  if (toasts.length === 0) return null;
+/**
+ * Web Admin HIG Single-Slot In-Place Toast:
+ * - Strictly maximum 1 Toast visible at a time (zero vertical stacking)
+ * - Consecutive notifications update in place with subtle pulse animation (no re-drop jitter)
+ */
+export const ToastStack: React.FC<{ toast: ActiveToast | null }> = ({ toast }) => {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const prevSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!toast || !el) {
+      prevSeqRef.current = 0;
+      return;
+    }
+    if (prevSeqRef.current !== 0 && prevSeqRef.current !== toast.seq) {
+      el.removeAttribute('data-updating');
+      void el.offsetWidth;
+      el.setAttribute('data-updating', 'true');
+    }
+    prevSeqRef.current = toast.seq;
+  }, [toast]);
+
+  if (!toast) return null;
+
+  const badgeVariant = toast.variant === 'info' ? 'accent' : toast.variant;
+  const badgeLabel =
+    toast.variant === 'destructive' ? '警告' : toast.variant === 'info' ? '提示' : '成功';
 
   return (
-    <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-none px-4 w-full max-w-md">
-      {toasts.map((t) => (
-        <div
-          key={t.id}
-          className={`pointer-events-auto inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-medium shadow-lg backdrop-blur-xl border animate-float-in ${
-            t.tone === 'success'
-              ? 'bg-emerald-50/95 dark:bg-emerald-950/90 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
-              : t.tone === 'error'
-                ? 'bg-rose-50/95 dark:bg-rose-950/90 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-800'
-                : 'bg-white/95 dark:bg-slate-900/95 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700'
-          }`}
-        >
-          {t.tone === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />}
-          {t.tone === 'error' && <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />}
-          {t.tone === 'info' && <Info className="w-4 h-4 text-brand-500 shrink-0" />}
-          <span>{t.message}</span>
-        </div>
-      ))}
+    <div className="hig-toast-region" role="status" aria-live="polite">
+      <div ref={boxRef} className="hig-toast hig-glass" data-variant={toast.variant}>
+        <span className="hig-badge shrink-0" data-variant={badgeVariant}>
+          {badgeLabel}
+        </span>
+        <span className="hig-toast-text flex-1 text-text-primary">{toast.message}</span>
+      </div>
     </div>
   );
 };
-

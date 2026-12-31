@@ -2,29 +2,109 @@
 @tailwind components;
 @tailwind utilities;
 
-@layer base {
-  html,
-  body,
-  #root {
-    min-height: 100%;
+/* Drop application-specific layout helpers built strictly on --hig-* tokens */
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+.drop-radar-ring {
+  border: 1px solid var(--hig-accent);
+  opacity: 0;
+}
+
+.drop-peer-tile {
+  background-color: var(--hig-bg-subtle);
+  border: 1px solid var(--hig-border-subtle);
+  border-radius: var(--hig-radius-md);
+  transition: background-color var(--hig-duration-instant) var(--hig-ease-standard),
+    border-color var(--hig-duration-instant) var(--hig-ease-standard),
+    transform var(--hig-duration-fast) var(--hig-ease-spring),
+    box-shadow var(--hig-duration-fast) var(--hig-ease-standard);
+}
+
+@media (hover: hover) {
+  .drop-peer-tile:hover {
+    background-color: var(--hig-bg-surface);
+    border-color: var(--hig-accent);
+    box-shadow: var(--hig-shadow-sm);
   }
+}
 
-  body {
-    @apply bg-[#f4f6fa] text-slate-900 dark:bg-[#0b101b] dark:text-slate-100 transition-colors duration-200;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+.drop-peer-tile[data-drag-over="true"] {
+  background-color: var(--hig-accent-subtle);
+  border-color: var(--hig-accent);
+  box-shadow: 0 0 0 3px var(--hig-focus-ring);
+  transform: scale(1.02);
+}
+
+.drop-zone {
+  background-color: var(--hig-bg-subtle);
+  border: 1.5px dashed var(--hig-border-default);
+  border-radius: var(--hig-radius-md);
+  transition: background-color var(--hig-duration-instant) var(--hig-ease-standard),
+    border-color var(--hig-duration-instant) var(--hig-ease-standard),
+    box-shadow var(--hig-duration-instant) var(--hig-ease-standard);
+}
+
+@media (hover: hover) {
+  .drop-zone:hover {
+    border-color: var(--hig-accent);
+    background-color: var(--hig-bg-hover);
   }
 }
 
-.glass-panel {
-  @apply bg-white/80 dark:bg-slate-900/75 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800/80 shadow-[0_8px_30px_rgb(15,23,42,0.05)] dark:shadow-[0_8px_30px_rgb(0,0,0,0.35)];
+.drop-zone[data-drag-over="true"] {
+  border-color: var(--hig-accent);
+  background-color: var(--hig-accent-subtle);
+  box-shadow: 0 0 0 3px var(--hig-focus-ring);
 }
 
-.subtle-scroll::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+.drop-progress-track {
+  background-color: var(--hig-bg-subtle);
+  border-radius: var(--hig-radius-full);
+  overflow: hidden;
 }
 
-.subtle-scroll::-webkit-scrollbar-thumb {
-  @apply bg-slate-300/70 dark:bg-slate-700/70 rounded-full;
+.drop-progress-fill {
+  background-color: var(--hig-accent);
+  border-radius: var(--hig-radius-full);
+  transition: width var(--hig-duration-fast) var(--hig-ease-standard);
 }
 
+.drop-progress-fill[data-warn="true"] {
+  background-color: var(--hig-warning);
+}
+
+.drop-feed-item {
+  background-color: var(--hig-bg-subtle);
+  border: 1px solid var(--hig-border-subtle);
+  border-radius: var(--hig-radius-md);
+  transition: border-color var(--hig-duration-instant) var(--hig-ease-standard);
+}
+
+.drop-feed-item[data-targeted="true"] {
+  background-color: var(--hig-accent-subtle);
+  border-color: var(--hig-accent);
+}
+
+.drop-floating-dock {
+  background-color: var(--hig-bg-elevated);
+  border: 1px solid var(--hig-border-default);
+  border-radius: var(--hig-radius-lg);
+  box-shadow: var(--hig-shadow-lg);
+}
+
+.drop-text-preview {
+  background-color: var(--hig-bg-surface);
+  border: 1px solid var(--hig-border-subtle);
+  border-radius: var(--hig-radius-sm);
+}
+
+.drop-popover {
+  background-color: var(--hig-bg-elevated);
+  border: 1px solid var(--hig-border-subtle);
+  border-radius: var(--hig-radius-lg);
+  box-shadow: var(--hig-shadow-lg);
+}

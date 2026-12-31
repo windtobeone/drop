@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   Download,
   Loader2,
   Send,
@@ -10,13 +11,21 @@ import {
 } from 'lucide-react';
 import type { PeerInfo, PipeOffer, TempItem } from '../types/api';
 import { formatBytes, formatSpeed } from '../lib/format';
+import { HigDialog } from './HigDialog';
 
 export interface ActivePipeTask {
   id: string;
   direction: 'outgoing' | 'incoming';
   offer: PipeOffer;
   downloadUrl?: string;
-  status: 'waiting_accept' | 'waiting_upload' | 'streaming' | 'completed' | 'rejected' | 'cancelled' | 'failed';
+  status:
+    | 'waiting_accept'
+    | 'waiting_upload'
+    | 'streaming'
+    | 'completed'
+    | 'rejected'
+    | 'cancelled'
+    | 'failed';
   bytesTransferred: number;
   totalBytes: number;
   speedBps: number;
@@ -39,6 +48,8 @@ interface TransferModalProps {
   uploadTasks: TempUploadTask[];
   textTargetPeer: PeerInfo | null;
   pickupItem: TempItem | null;
+  deleteTarget: TempItem | null;
+  deletingItem: boolean;
   onAcceptPipe: (task: ActivePipeTask) => void;
   onRejectPipe: (task: ActivePipeTask) => void;
   onCancelPipe: (task: ActivePipeTask) => void;
@@ -47,7 +58,11 @@ interface TransferModalProps {
   onSubmitPeerText: (peer: PeerInfo, content: string) => Promise<void>;
   onClosePickup: () => void;
   onCopyText: (content: string) => void;
+  onCancelDelete: () => void;
+  onConfirmDelete: (item: TempItem) => Promise<void>;
 }
+
+const PEER_TEXT_HINT = '仅对方与本机可见，纯内存暂存并在到期后自动清理';
 
 export const TransferModal: React.FC<TransferModalProps> = ({
   incomingOffer,
@@ -55,6 +70,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   uploadTasks,
   textTargetPeer,
   pickupItem,
+  deleteTarget,
+  deletingItem,
   onAcceptPipe,
   onRejectPipe,
   onCancelPipe,
@@ -63,100 +80,197 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   onSubmitPeerText,
   onClosePickup,
   onCopyText,
+  onCancelDelete,
+  onConfirmDelete,
 }) => {
   const [peerText, setPeerText] = useState('');
+  const [peerTextError, setPeerTextError] = useState('');
   const [sendingPeerText, setSendingPeerText] = useState(false);
 
-  const handlePeerTextSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!textTargetPeer || !peerText.trim() || sendingPeerText) return;
+  const peerTextRef = useRef<HTMLTextAreaElement | null>(null);
+  const cancelDeleteBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const validatePeerText = (val: string): string => {
+    if (!val.trim()) return '请输入要定向发送的文本内容';
+    return '';
+  };
+
+  const handleCloseTextDialog = () => {
+    setPeerText('');
+    setPeerTextError('');
+    onCloseTextModal();
+  };
+
+  const handlePeerTextSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!textTargetPeer) return;
+    const err = validatePeerText(peerText);
+    if (err) {
+      setPeerTextError(err);
+      peerTextRef.current?.focus();
+      return;
+    }
+    if (sendingPeerText) return;
     setSendingPeerText(true);
     try {
       await onSubmitPeerText(textTargetPeer, peerText);
       setPeerText('');
+      setPeerTextError('');
       onCloseTextModal();
     } finally {
       setSendingPeerText(false);
     }
   };
 
+  const incomingCanDismiss = Boolean(
+    incomingOffer &&
+      incomingOffer.status !== 'waiting_accept' &&
+      incomingOffer.status !== 'waiting_upload' &&
+      incomingOffer.status !== 'streaming'
+  );
+
   return (
     <>
-      {/* Incoming Zero-Disk Pipe Modal */}
-      {incomingOffer && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/45 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-3xl glass-panel p-6 animate-float-in">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-2xl bg-brand-500 text-white flex items-center justify-center shadow-sm">
-                  <Zap className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                    收到零落盘直通文件
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    来自 <strong className="text-slate-700 dark:text-slate-200">{incomingOffer.offer.senderName}</strong>
-                  </p>
-                </div>
-              </div>
-              {incomingOffer.status !== 'waiting_accept' && incomingOffer.status !== 'streaming' && (
-                <button
-                  type="button"
-                  onClick={() => onDismissPipe('incoming')}
-                  className="text-slate-400 hover:text-slate-600"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              )}
-            </div>
+      {/* 1. Plan B Destructive Confirmation Dialog (Cancel Left + Focused, Destructive Right) */}
+      <HigDialog
+        open={Boolean(deleteTarget)}
+        title={
+          deleteTarget
+            ? `销毁“${deleteTarget.kind === 'file' ? deleteTarget.name : '文本片段'}”？`
+            : '销毁暂存内容？'
+        }
+        size="alert"
+        variant="alert-destructive"
+        closeOnBackdrop={false}
+        closeOnEsc={!deletingItem}
+        showCloseButton={!deletingItem}
+        initialFocusRef={cancelDeleteBtnRef}
+        onClose={onCancelDelete}
+        footer={
+          deleteTarget ? (
+            <>
+              <button
+                ref={cancelDeleteBtnRef}
+                type="button"
+                disabled={deletingItem}
+                onClick={onCancelDelete}
+                className="hig-btn"
+                data-variant="secondary"
+                data-size="md"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                aria-busy={deletingItem ? 'true' : undefined}
+                onClick={() => void onConfirmDelete(deleteTarget)}
+                className="hig-btn"
+                data-variant="destructive"
+                data-size="md"
+              >
+                确认销毁
+              </button>
+            </>
+          ) : undefined
+        }
+      >
+        <p className="hig-body text-text-secondary m-0">
+          销毁后该暂存条目将从当前房间与服务器临时目录立即移除，关联取件码{' '}
+          <span className="hig-mono text-text-primary">#{deleteTarget?.code}</span>{' '}
+          将永久失效且无法恢复。
+        </p>
+      </HigDialog>
 
-            <div className="mt-4 rounded-2xl bg-slate-100/80 dark:bg-slate-800/80 p-4">
-              <div className="text-sm font-semibold text-slate-900 dark:text-white break-all">
-                {incomingOffer.offer.fileName}
-              </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center justify-between">
-                <span>大小：{formatBytes(incomingOffer.offer.fileSize)}</span>
-                <span className="text-brand-600 dark:text-brand-400 font-medium">纯内存直通 · 不写服务器盘</span>
-              </div>
-            </div>
-
-            {incomingOffer.status === 'waiting_accept' && (
-              <div className="mt-5 grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => onRejectPipe(incomingOffer)}
-                  className="h-10 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                >
-                  拒绝
-                </button>
+      {/* 2. Incoming Zero-Disk Pipe Offer Modal */}
+      <HigDialog
+        open={Boolean(incomingOffer)}
+        title="收到零落盘直通文件"
+        subtitle={incomingOffer ? `来自 ${incomingOffer.offer.senderName}` : undefined}
+        size="sm"
+        closeOnBackdrop={false}
+        closeOnEsc={incomingCanDismiss}
+        showCloseButton={incomingCanDismiss}
+        onClose={() => onDismissPipe('incoming')}
+        footer={
+          incomingOffer ? (
+            incomingOffer.status === 'waiting_accept' ? (
+              <>
                 <button
                   type="button"
                   onClick={() => onAcceptPipe(incomingOffer)}
-                  className="h-10 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+                  className="hig-btn"
+                  data-variant="primary"
+                  data-size="md"
                 >
                   <Download className="w-4 h-4" />
-                  接收并下载
+                  接收文件
                 </button>
+                <button
+                  type="button"
+                  onClick={() => onRejectPipe(incomingOffer)}
+                  className="hig-btn"
+                  data-variant="secondary"
+                  data-size="md"
+                >
+                  拒绝传输
+                </button>
+              </>
+            ) : incomingOffer.status === 'waiting_upload' || incomingOffer.status === 'streaming' ? (
+              <button
+                type="button"
+                onClick={() => onCancelPipe(incomingOffer)}
+                className="hig-btn"
+                data-variant="secondary"
+                data-size="md"
+              >
+                取消传输
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onDismissPipe('incoming')}
+                className="hig-btn"
+                data-variant="secondary"
+                data-size="md"
+              >
+                关闭窗口
+              </button>
+            )
+          ) : undefined
+        }
+      >
+        {incomingOffer && (
+          <div className="space-y-4">
+            <div className="hig-card-subtle">
+              <div className="flex items-start justify-between gap-2">
+                <div className="hig-card-title break-all">{incomingOffer.offer.fileName}</div>
+                <span className="hig-badge shrink-0" data-variant="accent">
+                  零落盘直通
+                </span>
               </div>
-            )}
+              <div className="hig-caption hig-tabular-nums mt-1.5">
+                文件大小：{formatBytes(incomingOffer.offer.fileSize)} · 经内存流实时透传，不写入服务器磁盘
+              </div>
+            </div>
 
             {(incomingOffer.status === 'waiting_upload' || incomingOffer.status === 'streaming') && (
-              <div className="mt-4 space-y-2.5">
-                <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between hig-caption text-text-primary hig-tabular-nums">
                   <span className="inline-flex items-center gap-1.5">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-brand-500" />
-                    {incomingOffer.status === 'waiting_upload' ? '正在等待发送方开始推流…' : '正在高速直通接收…'}
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-text" />
+                    {incomingOffer.status === 'waiting_upload'
+                      ? '正在等待发送端开始推流…'
+                      : '正在高速直通接收…'}
                   </span>
-                  <span className="font-mono">
+                  <span className="hig-mono">
                     {incomingOffer.totalBytes > 0
                       ? `${Math.min(100, Math.round((incomingOffer.bytesTransferred / incomingOffer.totalBytes) * 100))}%`
                       : formatBytes(incomingOffer.bytesTransferred)}
                   </span>
                 </div>
-                <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                <div className="h-2 drop-progress-track">
                   <div
-                    className="h-full bg-brand-500 transition-all duration-200"
+                    className="h-full drop-progress-fill"
                     style={{
                       width: `${
                         incomingOffer.totalBytes > 0
@@ -166,171 +280,181 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                     }}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-500">
-                  <span>
-                    {formatBytes(incomingOffer.bytesTransferred)} / {formatBytes(incomingOffer.totalBytes)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onCancelPipe(incomingOffer)}
-                    className="text-rose-500 hover:underline font-medium"
-                  >
-                    取消传输
-                  </button>
+                <div className="hig-caption hig-tabular-nums">
+                  已接收 {formatBytes(incomingOffer.bytesTransferred)} / {formatBytes(incomingOffer.totalBytes)}
                 </div>
               </div>
             )}
 
             {incomingOffer.status === 'completed' && (
-              <div className="mt-4 flex items-center justify-between rounded-xl bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 px-3.5 py-2.5 text-xs font-medium">
-                <span className="inline-flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4" />
-                  直通接收已完成（浏览器已保存文件）
+              <div className="hig-banner" data-variant="success">
+                <span className="inline-flex items-center gap-2 hig-caption text-success-text font-medium">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  直通接收已完成，浏览器已将文件保存至本地
                 </span>
-                <button type="button" onClick={() => onDismissPipe('incoming')} className="underline">
-                  关闭
-                </button>
               </div>
             )}
 
             {(incomingOffer.status === 'cancelled' || incomingOffer.status === 'failed') && (
-              <div className="mt-4 flex items-center justify-between rounded-xl bg-rose-500/10 text-rose-700 dark:text-rose-300 px-3.5 py-2.5 text-xs font-medium">
-                <span className="inline-flex items-center gap-1.5">
-                  <XCircle className="w-4 h-4" />
-                  {incomingOffer.reason || '传输已中断'}
+              <div className="hig-banner" data-variant="destructive">
+                <span className="inline-flex items-center gap-2 hig-caption text-destructive-text font-medium">
+                  <XCircle className="w-4 h-4 shrink-0" />
+                  {incomingOffer.reason || '直通传输已中断'}
                 </span>
-                <button type="button" onClick={() => onDismissPipe('incoming')} className="underline">
-                  关闭
-                </button>
               </div>
             )}
           </div>
-        </div>
-      )}
+        )}
+      </HigDialog>
 
-      {/* Directed Text Modal */}
-      {textTargetPeer && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/45 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-3xl glass-panel p-5 animate-float-in">
-            <div className="flex items-center justify-between mb-3">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                  定向发送文本给 {textTargetPeer.displayName}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  仅对方与你可见，纯内存存储到期自动清除
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onCloseTextModal}
-                className="w-8 h-8 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-400"
-              >
-                <X className="w-4 h-4" />
-              </button>
+      {/* 3. Directed Text Modal (Left-aligned Primary + Secondary, Zero-CLS 20px slot) */}
+      <HigDialog
+        open={Boolean(textTargetPeer)}
+        title={textTargetPeer ? `定向发送文本给 ${textTargetPeer.displayName}` : '定向发送文本'}
+        subtitle="内容仅收发双方可见，不向房间其他设备公开"
+        size="sm"
+        closeOnBackdrop={false}
+        onClose={handleCloseTextDialog}
+        footer={
+          <>
+            <button
+              type="button"
+              aria-busy={sendingPeerText ? 'true' : undefined}
+              onClick={() => void handlePeerTextSubmit()}
+              className="hig-btn"
+              data-variant="primary"
+              data-size="md"
+            >
+              <Send className="w-4 h-4" />
+              发送文本
+            </button>
+            <button
+              type="button"
+              disabled={sendingPeerText}
+              onClick={handleCloseTextDialog}
+              className="hig-btn"
+              data-variant="secondary"
+              data-size="md"
+            >
+              取消
+            </button>
+          </>
+        }
+      >
+        <form onSubmit={handlePeerTextSubmit} noValidate>
+          <div className="hig-field mb-0">
+            <label htmlFor="peerTextInput" className="hig-label">
+              文本内容
+              <span className="hig-required" aria-hidden="true">
+                *
+              </span>
+            </label>
+            <textarea
+              ref={peerTextRef}
+              id="peerTextInput"
+              rows={4}
+              value={peerText}
+              onChange={(e) => {
+                setPeerText(e.target.value);
+                if (peerTextError) setPeerTextError(validatePeerText(e.target.value));
+              }}
+              onBlur={() => {
+                if (peerText.length > 0) setPeerTextError(validatePeerText(peerText));
+              }}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  void handlePeerTextSubmit();
+                }
+              }}
+              aria-invalid={peerTextError ? 'true' : undefined}
+              placeholder="输入要定向发送给对方的文字、链接或代码…"
+              className="hig-textarea"
+            />
+            <div className="hig-field-msg" data-error={peerTextError ? 'true' : undefined}>
+              {peerTextError || PEER_TEXT_HINT}
             </div>
-            <form onSubmit={handlePeerTextSubmit} className="space-y-3">
-              <textarea
-                rows={4}
-                autoFocus
-                value={peerText}
-                onChange={(e) => setPeerText(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    void handlePeerTextSubmit(e);
-                  }
-                }}
-                placeholder="输入要定向发送给对方的文字或链接…"
-                className="w-full rounded-2xl p-3 text-sm bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-brand-500/40 resize-none"
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={onCloseTextModal}
-                  className="h-9 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={!peerText.trim() || sendingPeerText}
-                  className="h-9 px-4 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white text-xs font-medium inline-flex items-center gap-1.5"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  立即发送
-                </button>
-              </div>
-            </form>
           </div>
-        </div>
-      )}
+        </form>
+      </HigDialog>
 
-      {/* Pickup Code Lookup Result Modal */}
-      {pickupItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/45 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-3xl glass-panel p-5 animate-float-in">
-            <div className="flex items-center justify-between mb-3">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                  取件码 #{pickupItem.code}
-                </h3>
-                <p className="text-xs text-slate-500">来自 {pickupItem.senderName}</p>
-              </div>
-              <button
-                type="button"
-                onClick={onClosePickup}
-                className="w-8 h-8 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-400"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            {pickupItem.kind === 'file' ? (
-              <div className="rounded-2xl bg-slate-100/80 dark:bg-slate-800/80 p-4 space-y-3">
-                <div className="text-sm font-semibold break-all">{pickupItem.name}</div>
-                <div className="text-xs text-slate-500">文件大小：{formatBytes(pickupItem.size)}</div>
+      {/* 4. Pickup Code Lookup Result Modal */}
+      <HigDialog
+        open={Boolean(pickupItem)}
+        title={pickupItem ? `取件码 #${pickupItem.code}` : '取件详情'}
+        subtitle={pickupItem ? `来自 ${pickupItem.senderName}` : undefined}
+        size="sm"
+        closeOnBackdrop={true}
+        onClose={onClosePickup}
+        footer={
+          pickupItem ? (
+            <>
+              {pickupItem.kind === 'file' ? (
                 <a
                   href={pickupItem.downloadUrl}
                   download={pickupItem.name}
                   onClick={onClosePickup}
-                  className="w-full h-10 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
+                  className="hig-btn"
+                  data-variant="primary"
+                  data-size="md"
                 >
                   <Download className="w-4 h-4" />
-                  立即下载文件
+                  下载文件
                 </a>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs bg-slate-100 dark:bg-slate-800 rounded-2xl p-3.5">
-                  {pickupItem.textContent}
-                </pre>
+              ) : (
                 <button
                   type="button"
                   onClick={() => {
                     onCopyText(pickupItem.textContent);
                     onClosePickup();
                   }}
-                  className="w-full h-10 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-sm font-medium"
+                  className="hig-btn"
+                  data-variant="primary"
+                  data-size="md"
                 >
-                  复制文本内容
+                  <Copy className="w-4 h-4" />
+                  复制文本
                 </button>
+              )}
+              <button
+                type="button"
+                onClick={onClosePickup}
+                className="hig-btn"
+                data-variant="secondary"
+                data-size="md"
+              >
+                关闭窗口
+              </button>
+            </>
+          ) : undefined
+        }
+      >
+        {pickupItem &&
+          (pickupItem.kind === 'file' ? (
+            <div className="hig-card-subtle space-y-1.5">
+              <div className="hig-card-title break-all">{pickupItem.name}</div>
+              <div className="hig-caption hig-tabular-nums">
+                文件大小：{formatBytes(pickupItem.size)}
               </div>
-            )}
-          </div>
-        </div>
-      )}
+            </div>
+          ) : (
+            <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words font-sans hig-body text-text-primary hig-card-subtle m-0">
+              {pickupItem.textContent}
+            </pre>
+          ))}
+      </HigDialog>
 
       {/* Floating Progress Dock (Outgoing Pipe + Temp Uploads) */}
       {(outgoingPipe || uploadTasks.length > 0) && (
         <div className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm space-y-2.5">
           {outgoingPipe && (
-            <div className="rounded-2xl glass-panel p-4 animate-float-in">
+            <div className="drop-floating-dock hig-glass p-4 animate-float-in">
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="inline-flex items-center gap-1 text-[11px] font-medium text-brand-600 dark:text-brand-400">
-                    <Zap className="w-3.5 h-3.5" />
-                    零落盘直通 → {outgoingPipe.offer.targetPeerName}
+                  <div className="inline-flex items-center gap-1 hig-caption text-accent-text font-medium">
+                    <Zap className="w-3.5 h-3.5 shrink-0" />
+                    <span>零落盘直通 → {outgoingPipe.offer.targetPeerName}</span>
                   </div>
-                  <div className="text-sm font-semibold text-slate-900 dark:text-white truncate mt-0.5">
+                  <div className="hig-card-title truncate mt-0.5">
                     {outgoingPipe.offer.fileName}
                   </div>
                 </div>
@@ -341,7 +465,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                   <button
                     type="button"
                     onClick={() => onDismissPipe('outgoing')}
-                    className="text-slate-400 hover:text-slate-600"
+                    className="hig-btn hig-btn-icon shrink-0"
+                    data-variant="ghost"
+                    data-size="sm"
+                    aria-label="关闭进度卡片"
+                    data-tooltip="关闭进度卡片"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -351,23 +479,23 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               {(outgoingPipe.status === 'waiting_accept' ||
                 outgoingPipe.status === 'waiting_upload' ||
                 outgoingPipe.status === 'streaming') && (
-                <div className="mt-2.5 space-y-1.5">
-                  <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                <div className="mt-3 space-y-2">
+                  <div className="flex items-center justify-between hig-caption text-text-primary hig-tabular-nums">
                     <span className="inline-flex items-center gap-1.5">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-brand-500" />
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-text" />
                       {outgoingPipe.status === 'waiting_accept'
-                        ? '等待对方点击接收…'
+                        ? '等待对方确认接收…'
                         : `推流中 ${formatSpeed(outgoingPipe.speedBps)}`}
                     </span>
-                    <span className="font-mono">
+                    <span className="hig-mono">
                       {outgoingPipe.totalBytes > 0
                         ? `${Math.min(100, Math.round((outgoingPipe.bytesTransferred / outgoingPipe.totalBytes) * 100))}%`
                         : '0%'}
                     </span>
                   </div>
-                  <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                  <div className="h-1.5 drop-progress-track">
                     <div
-                      className="h-full bg-brand-500 transition-all duration-200"
+                      className="h-full drop-progress-fill"
                       style={{
                         width: `${
                           outgoingPipe.totalBytes > 0
@@ -377,24 +505,26 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                       }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[11px] text-slate-500">
+                  <div className="flex items-center justify-between hig-caption hig-tabular-nums">
                     <span>
                       {formatBytes(outgoingPipe.bytesTransferred)} / {formatBytes(outgoingPipe.totalBytes)}
                     </span>
                     <button
                       type="button"
                       onClick={() => onCancelPipe(outgoingPipe)}
-                      className="text-rose-500 hover:underline font-medium"
+                      className="hig-btn text-destructive-text"
+                      data-variant="ghost"
+                      data-size="sm"
                     >
-                      取消
+                      取消传输
                     </button>
                   </div>
                 </div>
               )}
 
               {outgoingPipe.status === 'completed' && (
-                <div className="mt-2 text-xs text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
+                <div className="mt-2.5 hig-caption text-success-text inline-flex items-center gap-1.5 font-medium">
+                  <CheckCircle2 className="w-4 h-4" />
                   对方已完整接收（0 字节落盘）
                 </div>
               )}
@@ -402,41 +532,40 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               {(outgoingPipe.status === 'rejected' ||
                 outgoingPipe.status === 'cancelled' ||
                 outgoingPipe.status === 'failed') && (
-                <div className="mt-2 text-xs text-rose-600 dark:text-rose-400 inline-flex items-center gap-1">
-                  <XCircle className="w-3.5 h-3.5" />
-                  {outgoingPipe.reason || '传输未完成'}
+                <div className="mt-2.5 hig-caption text-destructive-text inline-flex items-center gap-1.5 font-medium">
+                  <XCircle className="w-4 h-4" />
+                  {outgoingPipe.reason || '直通传输未完成'}
                 </div>
               )}
             </div>
           )}
 
           {uploadTasks.map((task) => {
-            const pct = task.total > 0 ? Math.min(100, Math.round((task.loaded / task.total) * 100)) : 0;
+            const pct =
+              task.total > 0 ? Math.min(100, Math.round((task.loaded / task.total) * 100)) : 0;
             return (
-              <div key={task.id} className="rounded-2xl glass-panel p-3.5 animate-float-in">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                    {task.fileName}
-                  </span>
+              <div key={task.id} className="drop-floating-dock hig-glass p-3.5 animate-float-in">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="hig-card-title truncate">{task.fileName}</span>
                   <button
                     type="button"
                     onClick={task.abort}
-                    className="text-rose-500 hover:underline shrink-0"
+                    className="hig-btn text-destructive-text shrink-0"
+                    data-variant="ghost"
+                    data-size="sm"
                   >
-                    取消
+                    取消上传
                   </button>
                 </div>
-                <div className="mt-2 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-                  <div
-                    className="h-full bg-brand-500 transition-all duration-150"
-                    style={{ width: `${pct}%` }}
-                  />
+                <div className="mt-2 h-1.5 drop-progress-track">
+                  <div className="h-full drop-progress-fill" style={{ width: `${pct}%` }} />
                 </div>
-                <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
+                <div className="mt-1.5 flex items-center justify-between hig-caption hig-tabular-nums">
                   <span>
-                    {task.targetName ? `定向 → ${task.targetName}` : '上传到房间暂存'} · {formatSpeed(task.speedBps)}
+                    {task.targetName ? `定向 → ${task.targetName}` : '上传至房间暂存'} ·{' '}
+                    {formatSpeed(task.speedBps)}
                   </span>
-                  <span className="font-mono">{pct}%</span>
+                  <span className="hig-mono">{pct}%</span>
                 </div>
               </div>
             );
@@ -446,4 +575,3 @@ export const TransferModal: React.FC<TransferModalProps> = ({
     </>
   );
 };
-
