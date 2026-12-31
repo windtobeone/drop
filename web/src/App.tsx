@@ -207,6 +207,8 @@ export default function App() {
     [notify]
   );
 
+  const isMobileDevice = (dropRoom.self?.deviceType || detectLocalDeviceType()) !== 'desktop';
+
   return (
     <div className="min-h-screen flex flex-col bg-bg-canvas text-text-primary drop-page-shell">
       <HeaderBar
@@ -229,6 +231,7 @@ export default function App() {
               peers={dropRoom.peers}
               selectedPeerIds={dropRoom.selectedPeerIds}
               transferMode={transferMode}
+              isMobileDevice={isMobileDevice}
               onChangeMode={handleChangeMode}
               onToggleSelectPeer={dropRoom.handleToggleSelectPeer}
               onSetSelectedPeerIds={dropRoom.setSelectedPeerIds}
@@ -250,6 +253,7 @@ export default function App() {
               maxTtlSeconds={info?.maxTtlSeconds ?? 86400}
               maxDownloads={maxDownloads}
               visibility={composerVisibility}
+              isMobileDevice={isMobileDevice}
               onChangeTtl={setTtlSeconds}
               onChangeMaxDownloads={setMaxDownloads}
               onChangeVisibility={handleChangeVisibility}
@@ -294,7 +298,7 @@ export default function App() {
         createdPrivateItem={tempTransfers.createdPrivateItem}
         deleteTarget={tempTransfers.deleteTarget}
         deletingItem={tempTransfers.deletingItem}
-        isMobileDevice={(dropRoom.self?.deviceType || detectLocalDeviceType()) !== 'desktop'}
+        isMobileDevice={isMobileDevice}
         hasFloatingBatchBar={dropRoom.selectedPeerIds.length > 0}
         activeIncomingSessionIds={pipeTransfers.activeIncomingSessionIds}
         batchMode={pipeTransfers.batchMode}

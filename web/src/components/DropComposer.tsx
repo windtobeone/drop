@@ -3,6 +3,8 @@ import {
   Clock,
   FileUp,
   Flame,
+  FolderOpen,
+  Image,
   Lock,
   Send,
   Type,
@@ -16,6 +18,7 @@ interface DropComposerProps {
   maxTtlSeconds: number;
   maxDownloads: number;
   visibility: 'public' | 'code';
+  isMobileDevice: boolean;
   onChangeTtl: (ttl: number) => void;
   onChangeMaxDownloads: (n: number) => void;
   onChangeVisibility: (v: 'public' | 'code') => void;
@@ -45,6 +48,7 @@ export const DropComposer: React.FC<DropComposerProps> = ({
   maxTtlSeconds,
   maxDownloads,
   visibility,
+  isMobileDevice,
   onChangeTtl,
   onChangeMaxDownloads,
   onChangeVisibility,
@@ -59,6 +63,7 @@ export const DropComposer: React.FC<DropComposerProps> = ({
   const [customCode, setCustomCode] = useState('');
   const [customCodeError, setCustomCodeError] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const customCodeRef = useRef<HTMLInputElement | null>(null);
 
@@ -270,9 +275,50 @@ export const DropComposer: React.FC<DropComposerProps> = ({
               : '支持多文件并发上传、Ctrl+V 粘贴截图或文本'}
             {maxFileSize > 0 ? ` · 单文件上限 ${formatBytes(maxFileSize)}` : ''}
           </div>
+          {isMobileDevice && (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  mediaInputRef.current?.click();
+                }}
+                className="hig-btn"
+                data-variant="primary"
+                data-size="md"
+              >
+                <Image className="w-4 h-4 shrink-0" />
+                选择相册 / 视频
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  inputRef.current?.click();
+                }}
+                className="hig-btn"
+                data-variant="secondary"
+                data-size="md"
+              >
+                <FolderOpen className="w-4 h-4 shrink-0" />
+                选择所有文件
+              </button>
+            </div>
+          )}
           <input
             ref={inputRef}
             type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              handleFiles(e.target.files ? Array.from(e.target.files) : []);
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={mediaInputRef}
+            type="file"
+            accept="image/*,video/*"
             multiple
             className="hidden"
             onChange={(e) => {

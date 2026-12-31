@@ -5,6 +5,8 @@ import {
   CheckSquare,
   Edit3,
   FileUp,
+  FolderOpen,
+  Image,
   Laptop,
   MessageSquarePlus,
   QrCode,
@@ -13,12 +15,14 @@ import {
   Zap,
 } from 'lucide-react';
 import type { DeviceType, PeerInfo, TransferMode } from '../types/api';
+import { HigDialog } from './HigDialog';
 
 interface PeerRadarProps {
   self: PeerInfo | null;
   peers: PeerInfo[];
   selectedPeerIds: string[];
   transferMode: TransferMode;
+  isMobileDevice: boolean;
   onChangeMode: (mode: TransferMode) => void;
   onToggleSelectPeer: (peerId: string) => void;
   onSetSelectedPeerIds: (peerIds: string[]) => void;
@@ -48,6 +52,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
   peers,
   selectedPeerIds,
   transferMode,
+  isMobileDevice,
   onChangeMode,
   onToggleSelectPeer,
   onSetSelectedPeerIds,
@@ -59,6 +64,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
   onOpenLanQr,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const selectedTargetsRef = useRef<PeerInfo[]>([]);
   const radarSectionRef = useRef<HTMLElement | null>(null);
   const peerCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -70,6 +76,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
   const [marqueeBox, setMarqueeBox] = useState<MarqueeBox | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
+  const [pickerDialogTargets, setPickerDialogTargets] = useState<PeerInfo[] | null>(null);
 
   const otherPeers = peers.filter((p) => p.id !== self?.id);
   const selectedSet = new Set(selectedPeerIds);
@@ -97,12 +104,22 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
     }
   }, [otherPeers.length, multiSelectMode]);
 
-  const pickFilesForTargets = (targets: PeerInfo[]) => {
+  const openNativePicker = (targets: PeerInfo[], kind: 'media' | 'all') => {
     selectedTargetsRef.current = targets;
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-      fileInputRef.current.click();
+    setPickerDialogTargets(null);
+    const input = kind === 'media' ? mediaInputRef.current : fileInputRef.current;
+    if (input) {
+      input.value = '';
+      input.click();
     }
+  };
+
+  const pickFilesForTargets = (targets: PeerInfo[]) => {
+    if (isMobileDevice) {
+      setPickerDialogTargets(targets);
+      return;
+    }
+    openNativePicker(targets, 'all');
   };
 
   const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -575,7 +592,86 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
           className="hidden"
           onChange={handleFilePicked}
         />
+        <input
+          ref={mediaInputRef}
+          type="file"
+          accept="image/*,video/*"
+          multiple
+          className="hidden"
+          onChange={handleFilePicked}
+        />
       </section>
+
+      {/* Mobile Dual-Picker Action Dialog (Photo/Video Gallery vs All Files) */}
+      <HigDialog
+        open={Boolean(pickerDialogTargets && pickerDialogTargets.length > 0)}
+        title={
+          pickerDialogTargets && pickerDialogTargets.length > 1
+            ? `群发给 ${pickerDialogTargets[0].displayName} 等 ${pickerDialogTargets.length} 台设备`
+            : pickerDialogTargets && pickerDialogTargets.length === 1
+              ? `发送给 ${pickerDialogTargets[0].displayName}`
+              : '选择发送内容'
+        }
+        subtitle={
+          transferMode === 'pipe'
+            ? '零落盘直通：内存流实时传，服务器不留存'
+            : '临时暂存发送：仅所选设备可见，按策略自动清理'
+        }
+        size="alert"
+        closeOnBackdrop={true}
+        onClose={() => setPickerDialogTargets(null)}
+        footer={
+          <button
+            type="button"
+            onClick={() => setPickerDialogTargets(null)}
+            className="hig-btn"
+            data-variant="secondary"
+            data-size="md"
+          >
+            取消
+          </button>
+        }
+      >
+        {pickerDialogTargets && (
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => openNativePicker(pickerDialogTargets, 'media')}
+              className="hig-btn w-full justify-start px-3.5"
+              data-variant="primary"
+              data-size="lg"
+            >
+              <Image className="w-4 h-4 shrink-0" />
+              <span>选择相册 / 视频</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openNativePicker(pickerDialogTargets, 'all')}
+              className="hig-btn w-full justify-start px-3.5"
+              data-variant="secondary"
+              data-size="lg"
+            >
+              <FolderOpen className="w-4 h-4 shrink-0 text-accent-text" />
+              <span>选择所有文件（文档 / 压缩包）</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const targets = pickerDialogTargets;
+                setPickerDialogTargets(null);
+                setMultiSelectMode(false);
+                onOpenTextToPeers(targets);
+              }}
+              className="hig-btn w-full justify-start px-3.5"
+              data-variant="secondary"
+              data-size="lg"
+            >
+              <MessageSquarePlus className="w-4 h-4 shrink-0 text-accent-text" />
+              <span>发送纯文本</span>
+            </button>
+          </div>
+        )}
+      </HigDialog>
 
       {/* HIG Floating Batch Action Bar (appears when >= 1 peer is selected) */}
       {selectedPeers.length > 0 && (
