@@ -202,11 +202,25 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
       ) : (
         <div className="space-y-3 overflow-y-auto max-h-[460px] pr-1">
           {filteredItems.map((item) => {
-            const isTargetedToMe = Boolean(item.targetPeerId && item.targetPeerId === selfId);
-            const isTargetedByMe = Boolean(item.targetPeerId && item.senderId === selfId);
+            const targetIds =
+              item.targetPeerIds && item.targetPeerIds.length > 0
+                ? item.targetPeerIds
+                : item.targetPeerId
+                  ? [item.targetPeerId]
+                  : [];
+            const targetNames = item.targetPeerNames || [];
+            const isTargeted = targetIds.length > 0;
+            const isTargetedToMe = Boolean(selfId && targetIds.includes(selfId));
+            const isTargetedByMe = Boolean(isTargeted && item.senderId === selfId);
             const isBurn = item.kind === 'file' && item.maxDownloads > 0;
             const urlInText = item.kind === 'text' ? extractFirstHttpUrl(item.textContent) : null;
             const isExpanded = Boolean(expandedTextIds[item.id]);
+            const targetSummary =
+              targetNames.length > 1
+                ? `已定向给 ${targetNames[0]} 等 ${targetIds.length} 人`
+                : targetNames.length === 1
+                  ? `已定向给 ${targetNames[0]}`
+                  : `已定向给 ${targetIds.length} 台设备`;
 
             return (
               <article
@@ -225,12 +239,25 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                         {item.kind === 'file' ? item.name : '文本片段'}
                       </h3>
                       {isTargetedToMe && (
-                        <span className="hig-badge" data-variant="accent">
-                          定向给你
+                        <span
+                          className="hig-badge hig-tabular-nums"
+                          data-variant="accent"
+                          data-tooltip={
+                            targetNames.length > 1 ? `接收设备：${targetNames.join('、')}` : undefined
+                          }
+                        >
+                          {targetIds.length > 1 ? `定向群发 · ${targetIds.length} 人` : '定向给你'}
                         </span>
                       )}
                       {isTargetedByMe && !isTargetedToMe && (
-                        <span className="hig-badge">定向发送</span>
+                        <span
+                          className="hig-badge hig-tabular-nums"
+                          data-tooltip={
+                            targetNames.length > 1 ? `接收设备：${targetNames.join('、')}` : undefined
+                          }
+                        >
+                          {targetSummary}
+                        </span>
                       )}
                       {isBurn && (
                         <span className="hig-badge hig-tabular-nums" data-variant="warning">

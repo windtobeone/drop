@@ -31,6 +31,7 @@ export interface UploadFileOptions {
   senderId: string;
   senderName: string;
   targetPeerId?: string;
+  targetPeerIds?: string[];
   ttlSeconds?: number;
   maxDownloads?: number;
   onProgress?: (loaded: number, total: number) => void;
@@ -46,7 +47,11 @@ export function uploadTempFile(opts: UploadFileOptions): UploadTaskHandle {
   params.set('room', opts.room);
   if (opts.senderId) params.set('senderId', opts.senderId);
   if (opts.senderName) params.set('senderName', opts.senderName);
-  if (opts.targetPeerId) params.set('targetPeerId', opts.targetPeerId);
+  if (opts.targetPeerIds && opts.targetPeerIds.length > 0) {
+    params.set('targetPeerIds', opts.targetPeerIds.join(','));
+  } else if (opts.targetPeerId) {
+    params.set('targetPeerId', opts.targetPeerId);
+  }
   if (opts.ttlSeconds && opts.ttlSeconds > 0) params.set('ttlSeconds', String(opts.ttlSeconds));
   if (opts.maxDownloads && opts.maxDownloads > 0) params.set('maxDownloads', String(opts.maxDownloads));
 
@@ -104,6 +109,7 @@ export async function createTextSnippet(input: {
   senderId: string;
   senderName: string;
   targetPeerId?: string;
+  targetPeerIds?: string[];
   content: string;
   ttlSeconds?: number;
 }): Promise<TempItem> {

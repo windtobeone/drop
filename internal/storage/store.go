@@ -36,44 +36,79 @@ var (
 
 // TempItem represents a temporary stored file or in-memory text snippet.
 type TempItem struct {
-	ID            string    `json:"id"`
-	Code          string    `json:"code"`
-	Room          string    `json:"room"`
-	Kind          string    `json:"kind"` // "file" | "text"
-	Name          string    `json:"name"`
-	MimeType      string    `json:"mimeType"`
-	Size          int64     `json:"size"`
-	TextContent   string    `json:"textContent"`
-	SenderID      string    `json:"senderId"`
-	SenderName    string    `json:"senderName"`
-	TargetPeerID  string    `json:"targetPeerId"`
-	CreatedAt     time.Time `json:"createdAt"`
-	ExpiresAt     time.Time `json:"expiresAt"`
-	MaxDownloads  int       `json:"maxDownloads"`
-	DownloadCount int       `json:"downloadCount"`
-	DownloadURL   string    `json:"downloadUrl"`
+	ID              string    `json:"id"`
+	Code            string    `json:"code"`
+	Room            string    `json:"room"`
+	Kind            string    `json:"kind"` // "file" | "text"
+	Name            string    `json:"name"`
+	MimeType        string    `json:"mimeType"`
+	Size            int64     `json:"size"`
+	TextContent     string    `json:"textContent"`
+	SenderID        string    `json:"senderId"`
+	SenderName      string    `json:"senderName"`
+	TargetPeerID    string    `json:"targetPeerId"`
+	TargetPeerIDs   []string  `json:"targetPeerIds,omitempty"`
+	TargetPeerNames []string  `json:"targetPeerNames,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
+	ExpiresAt       time.Time `json:"expiresAt"`
+	MaxDownloads    int       `json:"maxDownloads"`
+	DownloadCount   int       `json:"downloadCount"`
+	DownloadURL     string    `json:"downloadUrl"`
+}
+
+// EffectiveTargetPeerIDs returns the deduplicated list of target peer IDs for this item.
+func (t TempItem) EffectiveTargetPeerIDs() []string {
+	return normalizePeerIDList(t.TargetPeerID, t.TargetPeerIDs)
+}
+
+// IsTargeted reports whether the item is restricted to specific recipient peers.
+func (t TempItem) IsTargeted() bool {
+	return len(t.TargetPeerIDs) > 0 || strings.TrimSpace(t.TargetPeerID) != ""
+}
+
+// IsVisibleTo reports whether peerID is allowed to see this item in room listings.
+func (t TempItem) IsVisibleTo(peerID string) bool {
+	if !t.IsTargeted() {
+		return true
+	}
+	if peerID == "" {
+		return false
+	}
+	if t.SenderID == peerID {
+		return true
+	}
+	for _, id := range t.EffectiveTargetPeerIDs() {
+		if id == peerID {
+			return true
+		}
+	}
+	return false
 }
 
 // SaveFileParams contains metadata for saving a streamed upload.
 type SaveFileParams struct {
-	Room         string
-	FileName     string
-	MimeType     string
-	SenderID     string
-	SenderName   string
-	TargetPeerID string
-	TTL          time.Duration
-	MaxDownloads int
+	Room            string
+	FileName        string
+	MimeType        string
+	SenderID        string
+	SenderName      string
+	TargetPeerID    string
+	TargetPeerIDs   []string
+	TargetPeerNames []string
+	TTL             time.Duration
+	MaxDownloads    int
 }
 
 // SaveTextParams contains metadata for saving an in-memory text snippet.
 type SaveTextParams struct {
-	Room         string
-	Content      string
-	SenderID     string
-	SenderName   string
-	TargetPeerID string
-	TTL          time.Duration
+	Room            string
+	Content         string
+	SenderID        string
+	SenderName      string
+	TargetPeerID    string
+	TargetPeerIDs   []string
+	TargetPeerNames []string
+	TTL             time.Duration
 }
 
 // Callbacks decouples storage lifecycle events from the WebSocket hub.
@@ -228,23 +263,31 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 	}
 	cleanupPart = false
 
+	targetIDs := normalizePeerIDList(params.TargetPeerID, params.TargetPeerIDs)
+	primaryTarget := ""
+	if len(targetIDs) == 1 {
+		primaryTarget = targetIDs[0]
+	}
+
 	code := s.generateUniqueCodeLocked()
 	item := TempItem{
-		ID:            id,
-		Code:          code,
-		Room:          params.Room,
-		Kind:          "file",
-		Name:          cleanName,
-		MimeType:      mimeType,
-		Size:          written,
-		SenderID:      params.SenderID,
-		SenderName:    params.SenderName,
-		TargetPeerID:  params.TargetPeerID,
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(ttl),
-		MaxDownloads:  maxDl,
-		DownloadCount: 0,
-		DownloadURL:   "/api/files/" + id + "/download",
+		ID:              id,
+		Code:            code,
+		Room:            params.Room,
+		Kind:            "file",
+		Name:            cleanName,
+		MimeType:        mimeType,
+		Size:            written,
+		SenderID:        params.SenderID,
+		SenderName:      params.SenderName,
+		TargetPeerID:    primaryTarget,
+		TargetPeerIDs:   targetIDs,
+		TargetPeerNames: append([]string(nil), params.TargetPeerNames...),
+		CreatedAt:       now,
+		ExpiresAt:       now.Add(ttl),
+		MaxDownloads:    maxDl,
+		DownloadCount:   0,
+		DownloadURL:     "/api/files/" + id + "/download",
 	}
 
 	s.entries[id] = &storedEntry{
@@ -288,21 +331,29 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 	evTextEvents := s.enforceRoomTextLimitLocked(params.Room, MaxTextsPerRoom-1)
 	removedEvents = append(removedEvents, evTextEvents...)
 
+	targetIDs := normalizePeerIDList(params.TargetPeerID, params.TargetPeerIDs)
+	primaryTarget := ""
+	if len(targetIDs) == 1 {
+		primaryTarget = targetIDs[0]
+	}
+
 	code := s.generateUniqueCodeLocked()
 	item := TempItem{
-		ID:           id,
-		Code:         code,
-		Room:         params.Room,
-		Kind:         "text",
-		Name:         preview,
-		MimeType:     "text/plain; charset=utf-8",
-		Size:         int64(len(params.Content)),
-		TextContent:  params.Content,
-		SenderID:     params.SenderID,
-		SenderName:   params.SenderName,
-		TargetPeerID: params.TargetPeerID,
-		CreatedAt:    now,
-		ExpiresAt:    now.Add(ttl),
+		ID:              id,
+		Code:            code,
+		Room:            params.Room,
+		Kind:            "text",
+		Name:            preview,
+		MimeType:        "text/plain; charset=utf-8",
+		Size:            int64(len(params.Content)),
+		TextContent:     params.Content,
+		SenderID:        params.SenderID,
+		SenderName:      params.SenderName,
+		TargetPeerID:    primaryTarget,
+		TargetPeerIDs:   targetIDs,
+		TargetPeerNames: append([]string(nil), params.TargetPeerNames...),
+		CreatedAt:       now,
+		ExpiresAt:       now.Add(ttl),
 	}
 
 	s.entries[id] = &storedEntry{item: item}
@@ -331,7 +382,7 @@ func (s *Store) ListVisible(room, peerID string) []TempItem {
 		if e.deleted || e.item.Room != room {
 			continue
 		}
-		if e.item.TargetPeerID != "" && e.item.TargetPeerID != peerID && e.item.SenderID != peerID {
+		if !e.item.IsVisibleTo(peerID) {
 			continue
 		}
 		out = append(out, e.item)
@@ -820,5 +871,28 @@ func randomShortCode(length int) string {
 		out[i] = shortCodeAlphabet[n.Int64()]
 	}
 	return string(out)
+}
+
+func normalizePeerIDList(single string, list []string) []string {
+	seen := make(map[string]struct{}, len(list)+1)
+	out := make([]string, 0, len(list)+1)
+	add := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	add(single)
+	for _, id := range list {
+		add(id)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 

@@ -43,41 +43,43 @@ export interface TempUploadTask {
 }
 
 interface TransferModalProps {
-  incomingOffer: ActivePipeTask | null;
-  outgoingPipe: ActivePipeTask | null;
+  incomingOffers: ActivePipeTask[];
+  outgoingPipes: ActivePipeTask[];
   uploadTasks: TempUploadTask[];
-  textTargetPeer: PeerInfo | null;
+  textTargetPeers: PeerInfo[];
   pickupItem: TempItem | null;
   deleteTarget: TempItem | null;
   deletingItem: boolean;
   onAcceptPipe: (task: ActivePipeTask) => void;
   onRejectPipe: (task: ActivePipeTask) => void;
   onCancelPipe: (task: ActivePipeTask) => void;
-  onDismissPipe: (direction: 'incoming' | 'outgoing') => void;
+  onDismissIncoming: (pipeId: string) => void;
+  onDismissOutgoing: (pipeId: string) => void;
   onCloseTextModal: () => void;
-  onSubmitPeerText: (peer: PeerInfo, content: string) => Promise<void>;
+  onSubmitPeersText: (peers: PeerInfo[], content: string) => Promise<void>;
   onClosePickup: () => void;
   onCopyText: (content: string) => void;
   onCancelDelete: () => void;
   onConfirmDelete: (item: TempItem) => Promise<void>;
 }
 
-const PEER_TEXT_HINT = '仅对方与本机可见，纯内存暂存并在到期后自动清理';
+const PEER_TEXT_HINT = '仅所选接收方与本机可见，纯内存暂存并在到期后自动清理';
 
 export const TransferModal: React.FC<TransferModalProps> = ({
-  incomingOffer,
-  outgoingPipe,
+  incomingOffers,
+  outgoingPipes,
   uploadTasks,
-  textTargetPeer,
+  textTargetPeers,
   pickupItem,
   deleteTarget,
   deletingItem,
   onAcceptPipe,
   onRejectPipe,
   onCancelPipe,
-  onDismissPipe,
+  onDismissIncoming,
+  onDismissOutgoing,
   onCloseTextModal,
-  onSubmitPeerText,
+  onSubmitPeersText,
   onClosePickup,
   onCopyText,
   onCancelDelete,
@@ -89,6 +91,9 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
   const peerTextRef = useRef<HTMLTextAreaElement | null>(null);
   const cancelDeleteBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const activeIncoming = incomingOffers[0] || null;
+  const queuedIncomingCount = Math.max(0, incomingOffers.length - 1);
 
   const validatePeerText = (val: string): string => {
     if (!val.trim()) return '请输入要定向发送的文本内容';
@@ -103,7 +108,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
   const handlePeerTextSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!textTargetPeer) return;
+    if (textTargetPeers.length === 0) return;
     const err = validatePeerText(peerText);
     if (err) {
       setPeerTextError(err);
@@ -113,7 +118,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
     if (sendingPeerText) return;
     setSendingPeerText(true);
     try {
-      await onSubmitPeerText(textTargetPeer, peerText);
+      await onSubmitPeersText(textTargetPeers, peerText);
       setPeerText('');
       setPeerTextError('');
       onCloseTextModal();
@@ -123,11 +128,23 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   };
 
   const incomingCanDismiss = Boolean(
-    incomingOffer &&
-      incomingOffer.status !== 'waiting_accept' &&
-      incomingOffer.status !== 'waiting_upload' &&
-      incomingOffer.status !== 'streaming'
+    activeIncoming &&
+      activeIncoming.status !== 'waiting_accept' &&
+      activeIncoming.status !== 'waiting_upload' &&
+      activeIncoming.status !== 'streaming'
   );
+
+  const textModalTitle =
+    textTargetPeers.length > 1
+      ? `定向群发文本给 ${textTargetPeers[0].displayName} 等 ${textTargetPeers.length} 台设备`
+      : textTargetPeers.length === 1
+        ? `定向发送文本给 ${textTargetPeers[0].displayName}`
+        : '定向发送文本';
+
+  const textModalSubtitle =
+    textTargetPeers.length > 1
+      ? `接收设备：${textTargetPeers.map((p) => p.displayName).join('、')}`
+      : '内容仅收发双方可见，不向房间其他设备公开';
 
   return (
     <>
@@ -181,23 +198,31 @@ export const TransferModal: React.FC<TransferModalProps> = ({
         </p>
       </HigDialog>
 
-      {/* 2. Incoming Zero-Disk Pipe Offer Modal */}
+      {/* 2. Incoming Zero-Disk Pipe Offer Modal (Queued safely) */}
       <HigDialog
-        open={Boolean(incomingOffer)}
+        open={Boolean(activeIncoming)}
         title="收到零落盘直通文件"
-        subtitle={incomingOffer ? `来自 ${incomingOffer.offer.senderName}` : undefined}
+        subtitle={
+          activeIncoming
+            ? queuedIncomingCount > 0
+              ? `来自 ${activeIncoming.offer.senderName}（队列中还有 ${queuedIncomingCount} 项待处理）`
+              : `来自 ${activeIncoming.offer.senderName}`
+            : undefined
+        }
         size="sm"
         closeOnBackdrop={false}
         closeOnEsc={incomingCanDismiss}
         showCloseButton={incomingCanDismiss}
-        onClose={() => onDismissPipe('incoming')}
+        onClose={() => {
+          if (activeIncoming) onDismissIncoming(activeIncoming.id);
+        }}
         footer={
-          incomingOffer ? (
-            incomingOffer.status === 'waiting_accept' ? (
+          activeIncoming ? (
+            activeIncoming.status === 'waiting_accept' ? (
               <>
                 <button
                   type="button"
-                  onClick={() => onAcceptPipe(incomingOffer)}
+                  onClick={() => onAcceptPipe(activeIncoming)}
                   className="hig-btn"
                   data-variant="primary"
                   data-size="md"
@@ -207,7 +232,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onRejectPipe(incomingOffer)}
+                  onClick={() => onRejectPipe(activeIncoming)}
                   className="hig-btn"
                   data-variant="secondary"
                   data-size="md"
@@ -215,10 +240,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                   拒绝传输
                 </button>
               </>
-            ) : incomingOffer.status === 'waiting_upload' || incomingOffer.status === 'streaming' ? (
+            ) : activeIncoming.status === 'waiting_upload' ||
+              activeIncoming.status === 'streaming' ? (
               <button
                 type="button"
-                onClick={() => onCancelPipe(incomingOffer)}
+                onClick={() => onCancelPipe(activeIncoming)}
                 className="hig-btn"
                 data-variant="secondary"
                 data-size="md"
@@ -228,44 +254,45 @@ export const TransferModal: React.FC<TransferModalProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={() => onDismissPipe('incoming')}
+                onClick={() => onDismissIncoming(activeIncoming.id)}
                 className="hig-btn"
                 data-variant="secondary"
                 data-size="md"
               >
-                关闭窗口
+                {queuedIncomingCount > 0 ? '处理下一项' : '关闭窗口'}
               </button>
             )
           ) : undefined
         }
       >
-        {incomingOffer && (
+        {activeIncoming && (
           <div className="space-y-4">
             <div className="hig-card-subtle">
               <div className="flex items-start justify-between gap-2">
-                <div className="hig-card-title break-all">{incomingOffer.offer.fileName}</div>
+                <div className="hig-card-title break-all">{activeIncoming.offer.fileName}</div>
                 <span className="hig-badge shrink-0" data-variant="accent">
                   零落盘直通
                 </span>
               </div>
               <div className="hig-caption hig-tabular-nums mt-1.5">
-                文件大小：{formatBytes(incomingOffer.offer.fileSize)} · 经内存流实时透传，不写入服务器磁盘
+                文件大小：{formatBytes(activeIncoming.offer.fileSize)} · 经内存流实时透传，不写入服务器磁盘
               </div>
             </div>
 
-            {(incomingOffer.status === 'waiting_upload' || incomingOffer.status === 'streaming') && (
+            {(activeIncoming.status === 'waiting_upload' ||
+              activeIncoming.status === 'streaming') && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between hig-caption text-text-primary hig-tabular-nums">
                   <span className="inline-flex items-center gap-1.5">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-text" />
-                    {incomingOffer.status === 'waiting_upload'
+                    {activeIncoming.status === 'waiting_upload'
                       ? '正在等待发送端开始推流…'
                       : '正在高速直通接收…'}
                   </span>
                   <span className="hig-mono">
-                    {incomingOffer.totalBytes > 0
-                      ? `${Math.min(100, Math.round((incomingOffer.bytesTransferred / incomingOffer.totalBytes) * 100))}%`
-                      : formatBytes(incomingOffer.bytesTransferred)}
+                    {activeIncoming.totalBytes > 0
+                      ? `${Math.min(100, Math.round((activeIncoming.bytesTransferred / activeIncoming.totalBytes) * 100))}%`
+                      : formatBytes(activeIncoming.bytesTransferred)}
                   </span>
                 </div>
                 <div className="h-2 drop-progress-track">
@@ -273,20 +300,24 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                     className="h-full drop-progress-fill"
                     style={{
                       width: `${
-                        incomingOffer.totalBytes > 0
-                          ? Math.min(100, (incomingOffer.bytesTransferred / incomingOffer.totalBytes) * 100)
+                        activeIncoming.totalBytes > 0
+                          ? Math.min(
+                              100,
+                              (activeIncoming.bytesTransferred / activeIncoming.totalBytes) * 100
+                            )
                           : 15
                       }%`,
                     }}
                   />
                 </div>
                 <div className="hig-caption hig-tabular-nums">
-                  已接收 {formatBytes(incomingOffer.bytesTransferred)} / {formatBytes(incomingOffer.totalBytes)}
+                  已接收 {formatBytes(activeIncoming.bytesTransferred)} /{' '}
+                  {formatBytes(activeIncoming.totalBytes)}
                 </div>
               </div>
             )}
 
-            {incomingOffer.status === 'completed' && (
+            {activeIncoming.status === 'completed' && (
               <div className="hig-banner" data-variant="success">
                 <span className="inline-flex items-center gap-2 hig-caption text-success-text font-medium">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -295,11 +326,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               </div>
             )}
 
-            {(incomingOffer.status === 'cancelled' || incomingOffer.status === 'failed') && (
+            {(activeIncoming.status === 'cancelled' || activeIncoming.status === 'failed') && (
               <div className="hig-banner" data-variant="destructive">
                 <span className="inline-flex items-center gap-2 hig-caption text-destructive-text font-medium">
                   <XCircle className="w-4 h-4 shrink-0" />
-                  {incomingOffer.reason || '直通传输已中断'}
+                  {activeIncoming.reason || '直通传输已中断'}
                 </span>
               </div>
             )}
@@ -307,11 +338,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
         )}
       </HigDialog>
 
-      {/* 3. Directed Text Modal (Left-aligned Primary + Secondary, Zero-CLS 20px slot) */}
+      {/* 3. Directed Text Modal (Single or Multi-target) */}
       <HigDialog
-        open={Boolean(textTargetPeer)}
-        title={textTargetPeer ? `定向发送文本给 ${textTargetPeer.displayName}` : '定向发送文本'}
-        subtitle="内容仅收发双方可见，不向房间其他设备公开"
+        open={textTargetPeers.length > 0}
+        title={textModalTitle}
+        subtitle={textModalSubtitle}
         size="sm"
         closeOnBackdrop={false}
         onClose={handleCloseTextDialog}
@@ -367,7 +398,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                 }
               }}
               aria-invalid={peerTextError ? 'true' : undefined}
-              placeholder="输入要定向发送给对方的文字、链接或代码…"
+              placeholder="输入要定向发送给所选设备的文字、链接或代码…"
               className="hig-textarea"
             />
             <div className="hig-field-msg" data-error={peerTextError ? 'true' : undefined}>
@@ -443,28 +474,26 @@ export const TransferModal: React.FC<TransferModalProps> = ({
           ))}
       </HigDialog>
 
-      {/* Floating Progress Dock (Outgoing Pipe + Temp Uploads) */}
-      {(outgoingPipe || uploadTasks.length > 0) && (
-        <div className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm space-y-2.5">
-          {outgoingPipe && (
-            <div className="drop-floating-dock hig-glass p-4 animate-float-in">
+      {/* Floating Progress Dock (Multi-stream Outgoing Pipes + Temp Uploads) */}
+      {(outgoingPipes.length > 0 || uploadTasks.length > 0) && (
+        <div className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm max-h-[60vh] overflow-y-auto space-y-2.5 pr-0.5">
+          {outgoingPipes.map((pipeTask) => (
+            <div key={pipeTask.id} className="drop-floating-dock hig-glass p-4 animate-float-in">
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="inline-flex items-center gap-1 hig-caption text-accent-text font-medium">
                     <Zap className="w-3.5 h-3.5 shrink-0" />
-                    <span>零落盘直通 → {outgoingPipe.offer.targetPeerName}</span>
+                    <span>零落盘直通 → {pipeTask.offer.targetPeerName}</span>
                   </div>
-                  <div className="hig-card-title truncate mt-0.5">
-                    {outgoingPipe.offer.fileName}
-                  </div>
+                  <div className="hig-card-title truncate mt-0.5">{pipeTask.offer.fileName}</div>
                 </div>
-                {(outgoingPipe.status === 'completed' ||
-                  outgoingPipe.status === 'rejected' ||
-                  outgoingPipe.status === 'cancelled' ||
-                  outgoingPipe.status === 'failed') && (
+                {(pipeTask.status === 'completed' ||
+                  pipeTask.status === 'rejected' ||
+                  pipeTask.status === 'cancelled' ||
+                  pipeTask.status === 'failed') && (
                   <button
                     type="button"
-                    onClick={() => onDismissPipe('outgoing')}
+                    onClick={() => onDismissOutgoing(pipeTask.id)}
                     className="hig-btn hig-btn-icon shrink-0"
                     data-variant="ghost"
                     data-size="sm"
@@ -476,20 +505,20 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                 )}
               </div>
 
-              {(outgoingPipe.status === 'waiting_accept' ||
-                outgoingPipe.status === 'waiting_upload' ||
-                outgoingPipe.status === 'streaming') && (
+              {(pipeTask.status === 'waiting_accept' ||
+                pipeTask.status === 'waiting_upload' ||
+                pipeTask.status === 'streaming') && (
                 <div className="mt-3 space-y-2">
                   <div className="flex items-center justify-between hig-caption text-text-primary hig-tabular-nums">
                     <span className="inline-flex items-center gap-1.5">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-text" />
-                      {outgoingPipe.status === 'waiting_accept'
+                      {pipeTask.status === 'waiting_accept'
                         ? '等待对方确认接收…'
-                        : `推流中 ${formatSpeed(outgoingPipe.speedBps)}`}
+                        : `推流中 ${formatSpeed(pipeTask.speedBps)}`}
                     </span>
                     <span className="hig-mono">
-                      {outgoingPipe.totalBytes > 0
-                        ? `${Math.min(100, Math.round((outgoingPipe.bytesTransferred / outgoingPipe.totalBytes) * 100))}%`
+                      {pipeTask.totalBytes > 0
+                        ? `${Math.min(100, Math.round((pipeTask.bytesTransferred / pipeTask.totalBytes) * 100))}%`
                         : '0%'}
                     </span>
                   </div>
@@ -498,8 +527,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                       className="h-full drop-progress-fill"
                       style={{
                         width: `${
-                          outgoingPipe.totalBytes > 0
-                            ? Math.min(100, (outgoingPipe.bytesTransferred / outgoingPipe.totalBytes) * 100)
+                          pipeTask.totalBytes > 0
+                            ? Math.min(100, (pipeTask.bytesTransferred / pipeTask.totalBytes) * 100)
                             : 10
                         }%`,
                       }}
@@ -507,11 +536,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                   </div>
                   <div className="flex items-center justify-between hig-caption hig-tabular-nums">
                     <span>
-                      {formatBytes(outgoingPipe.bytesTransferred)} / {formatBytes(outgoingPipe.totalBytes)}
+                      {formatBytes(pipeTask.bytesTransferred)} / {formatBytes(pipeTask.totalBytes)}
                     </span>
                     <button
                       type="button"
-                      onClick={() => onCancelPipe(outgoingPipe)}
+                      onClick={() => onCancelPipe(pipeTask)}
                       className="hig-btn text-destructive-text"
                       data-variant="ghost"
                       data-size="sm"
@@ -522,23 +551,23 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                 </div>
               )}
 
-              {outgoingPipe.status === 'completed' && (
+              {pipeTask.status === 'completed' && (
                 <div className="mt-2.5 hig-caption text-success-text inline-flex items-center gap-1.5 font-medium">
                   <CheckCircle2 className="w-4 h-4" />
                   对方已完整接收（0 字节落盘）
                 </div>
               )}
 
-              {(outgoingPipe.status === 'rejected' ||
-                outgoingPipe.status === 'cancelled' ||
-                outgoingPipe.status === 'failed') && (
+              {(pipeTask.status === 'rejected' ||
+                pipeTask.status === 'cancelled' ||
+                pipeTask.status === 'failed') && (
                 <div className="mt-2.5 hig-caption text-destructive-text inline-flex items-center gap-1.5 font-medium">
                   <XCircle className="w-4 h-4" />
-                  {outgoingPipe.reason || '直通传输未完成'}
+                  {pipeTask.reason || '直通传输未完成'}
                 </div>
               )}
             </div>
-          )}
+          ))}
 
           {uploadTasks.map((task) => {
             const pct =

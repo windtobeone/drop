@@ -92,6 +92,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	senderID := strings.TrimSpace(q.Get("senderId"))
 	senderName := hub.SanitizeDisplayName(q.Get("senderName"))
 	targetPeerID := strings.TrimSpace(q.Get("targetPeerId"))
+	rawTargetPeerIDs := parseCSVList(q.Get("targetPeerIds"))
 	ttlSeconds := parseIntDefault(q.Get("ttlSeconds"), 0)
 	maxDownloads := parseIntDefault(q.Get("maxDownloads"), 0)
 	queryFileName := q.Get("fileName")
@@ -105,9 +106,12 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		senderName = "局域网设备"
 	}
 
-	if targetPeerID != "" {
-		target, ok := s.hub.GetPeer(targetPeerID)
-		if !ok || target.Room != room {
+	var targetIDs []string
+	var targetNames []string
+	if targetPeerID != "" || len(rawTargetPeerIDs) > 0 {
+		var ok bool
+		targetIDs, targetNames, ok = s.resolveOnlineTargets(room, targetPeerID, rawTargetPeerIDs)
+		if !ok {
 			writeError(w, http.StatusNotFound, "TARGET_OFFLINE", "目标设备当前不在线或不在同一房间")
 			return
 		}
@@ -169,8 +173,12 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 					senderName = hub.SanitizeDisplayName(val)
 				}
 			case "targetPeerId":
-				if targetPeerID == "" {
+				if targetPeerID == "" && len(targetIDs) == 0 && val != "" {
 					targetPeerID = val
+				}
+			case "targetPeerIds":
+				if len(rawTargetPeerIDs) == 0 && len(targetIDs) == 0 && val != "" {
+					rawTargetPeerIDs = parseCSVList(val)
 				}
 			case "ttlSeconds":
 				if q.Get("ttlSeconds") == "" {
@@ -203,20 +211,30 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		fileName = "unnamed-file"
 	}
 
+	if len(targetIDs) == 0 && (targetPeerID != "" || len(rawTargetPeerIDs) > 0) {
+		var ok bool
+		targetIDs, targetNames, ok = s.resolveOnlineTargets(room, targetPeerID, rawTargetPeerIDs)
+		if !ok {
+			writeError(w, http.StatusNotFound, "TARGET_OFFLINE", "目标设备当前不在线或不在同一房间")
+			return
+		}
+	}
+
 	var ttl time.Duration
 	if ttlSeconds > 0 {
 		ttl = time.Duration(ttlSeconds) * time.Second
 	}
 
 	item, err := s.store.SaveFile(r.Context(), storage.SaveFileParams{
-		Room:         room,
-		FileName:     fileName,
-		MimeType:     mimeType,
-		SenderID:     senderID,
-		SenderName:   senderName,
-		TargetPeerID: targetPeerID,
-		TTL:          ttl,
-		MaxDownloads: maxDownloads,
+		Room:            room,
+		FileName:        fileName,
+		MimeType:        mimeType,
+		SenderID:        senderID,
+		SenderName:      senderName,
+		TargetPeerIDs:   targetIDs,
+		TargetPeerNames: targetNames,
+		TTL:             ttl,
+		MaxDownloads:    maxDownloads,
 	}, fileReader)
 	if err != nil {
 		switch {
@@ -325,12 +343,13 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Room         string `json:"room"`
-		SenderID     string `json:"senderId"`
-		SenderName   string `json:"senderName"`
-		TargetPeerID string `json:"targetPeerId"`
-		Content      string `json:"content"`
-		TTLSeconds   int    `json:"ttlSeconds"`
+		Room          string   `json:"room"`
+		SenderID      string   `json:"senderId"`
+		SenderName    string   `json:"senderName"`
+		TargetPeerID  string   `json:"targetPeerId"`
+		TargetPeerIDs []string `json:"targetPeerIds"`
+		Content       string   `json:"content"`
+		TTLSeconds    int      `json:"ttlSeconds"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, storage.MaxTextSize+8192)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", "请求体格式无效")
@@ -348,9 +367,12 @@ func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 		senderName = "局域网设备"
 	}
 
-	if body.TargetPeerID != "" {
-		target, ok := s.hub.GetPeer(body.TargetPeerID)
-		if !ok || target.Room != room {
+	var targetIDs []string
+	var targetNames []string
+	if strings.TrimSpace(body.TargetPeerID) != "" || len(body.TargetPeerIDs) > 0 {
+		var ok bool
+		targetIDs, targetNames, ok = s.resolveOnlineTargets(room, body.TargetPeerID, body.TargetPeerIDs)
+		if !ok {
 			writeError(w, http.StatusNotFound, "TARGET_OFFLINE", "目标设备当前不在线或不在同一房间")
 			return
 		}
@@ -362,12 +384,13 @@ func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 	}
 
 	item, err := s.store.SaveText(storage.SaveTextParams{
-		Room:         room,
-		Content:      body.Content,
-		SenderID:     strings.TrimSpace(body.SenderID),
-		SenderName:   senderName,
-		TargetPeerID: strings.TrimSpace(body.TargetPeerID),
-		TTL:          ttl,
+		Room:            room,
+		Content:         body.Content,
+		SenderID:        strings.TrimSpace(body.SenderID),
+		SenderName:      senderName,
+		TargetPeerIDs:   targetIDs,
+		TargetPeerNames: targetNames,
+		TTL:             ttl,
 	})
 	if err != nil {
 		switch {
@@ -572,14 +595,68 @@ func (s *Server) handleUploadPipe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) notifyItemAdded(item storage.TempItem) {
-	if item.TargetPeerID != "" {
-		s.hub.SendToPeer(item.TargetPeerID, "item_added", item)
-		if item.SenderID != "" && item.SenderID != item.TargetPeerID {
-			s.hub.SendToPeer(item.SenderID, "item_added", item)
+	s.dispatchItemEvent(item, "item_added", item)
+}
+
+func (s *Server) dispatchItemEvent(item storage.TempItem, eventType string, payload any) {
+	if item.IsTargeted() {
+		recipients := make(map[string]struct{})
+		for _, id := range item.EffectiveTargetPeerIDs() {
+			recipients[id] = struct{}{}
+		}
+		if item.SenderID != "" {
+			recipients[item.SenderID] = struct{}{}
+		}
+		for peerID := range recipients {
+			s.hub.SendToPeer(peerID, eventType, payload)
 		}
 		return
 	}
-	s.hub.BroadcastRoom(item.Room, "item_added", item, "")
+	s.hub.BroadcastRoom(item.Room, eventType, payload, "")
+}
+
+func (s *Server) resolveOnlineTargets(room, single string, multi []string) ([]string, []string, bool) {
+	seen := make(map[string]struct{})
+	ids := make([]string, 0, len(multi)+1)
+	names := make([]string, 0, len(multi)+1)
+
+	check := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		if peer, ok := s.hub.GetPeer(id); ok && peer.Room == room {
+			ids = append(ids, peer.ID)
+			names = append(names, peer.DisplayName)
+		}
+	}
+
+	check(single)
+	for _, id := range multi {
+		check(id)
+	}
+	if len(ids) == 0 {
+		return nil, nil, false
+	}
+	return ids, names, true
+}
+
+func parseCSVList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 type countingResponseWriter struct {

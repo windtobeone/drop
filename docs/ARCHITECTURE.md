@@ -199,6 +199,8 @@ stateDiagram-v2
   "senderId": "p_a1b2c3d4e5f6",
   "senderName": "银色海豚",
   "targetPeerId": "",
+  "targetPeerIds": [],
+  "targetPeerNames": [],
   "createdAt": "2026-12-31T01:55:00Z",
   "expiresAt": "2026-12-31T02:25:00Z",
   "maxDownloads": 0,
@@ -208,7 +210,9 @@ stateDiagram-v2
 ```
 - `kind` 枚举：`"file" | "text"`
 - 当 `kind == "text"` 时，`textContent` 包含纯文本内容，`downloadUrl` 为空字符串。
-- 当 `targetPeerId != ""` 时，为定向投递项（仅目标设备与发送设备可见，不向房间其他设备暴露）。
+- **精准定向与多选群发可见性规则**：
+  - 当 `targetPeerIds` 为空且 `targetPeerId == ""` 时，为房间公共暂存项，当前房间所有在线设备可见；
+  - 当指定 1 个或多个目标设备（`targetPeerIds` 非空）时，**服务端仅保存 1 份文件/文本**，且严格仅对 `senderId` 及 `targetPeerIds` 列表中的目标设备可见与推送 WS 事件，同一房间内未选中的其他设备完全不可见；`targetPeerId` 在单目标场景同步填入首个目标 ID 以保持向后兼容。
 
 ### 6.4 `PipeOffer`（直通会话）
 ```json
@@ -249,10 +253,10 @@ stateDiagram-v2
 | `GET` | `/api/health` | 健康检查，返回 `{"status":"ok"}` |
 | `GET` | `/api/info` | 获取服务配置、配额使用量与本机局域网访问 URL 列表 |
 | `GET` | `/api/rooms/{room}/items?peerId={peerId}` | 获取当前房间对 `peerId` 可见的全部有效暂存文件与文本，返回 `{"items": TempItem[]}`（按时间倒序） |
-| `POST` | `/api/files` | 流式上传暂存文件。支持 `multipart/form-data`（字段 `file`）与原始二进制流（`fileName` 放 Query 或 `X-File-Name` 头），元数据通过 Query 参数 `room`, `senderId`, `senderName`, `targetPeerId`, `ttlSeconds`, `maxDownloads` 传递以保证零缓冲流式读盘，返回 `201 Created` + `TempItem` |
+| `POST` | `/api/files` | 流式上传暂存文件。支持 `multipart/form-data`（字段 `file`）与原始二进制流（`fileName` 放 Query 或 `X-File-Name` 头），元数据通过 Query 参数 `room`, `senderId`, `senderName`, `targetPeerId`, `targetPeerIds`（逗号分隔多目标 ID）, `ttlSeconds`, `maxDownloads` 传递以保证零缓冲流式读盘，返回 `201 Created` + `TempItem` |
 | `GET` / `HEAD` | `/api/files/{id}/download` | 浏览器原生下载暂存文件（支持 `Range` 断点续传、安全响应头；`GET` 完整下载触发计数与阅后即焚） |
 | `DELETE` | `/api/files/{id}?room={room}` | 主动销毁指定暂存文件或文本，返回 `{"deleted":true,"id":"..."}` 并广播 `item_removed` |
-| `POST` | `/api/texts` | 发送纯文本至房间公共暂存栏或定向发送给指定设备，JSON body `{room, senderId, senderName, targetPeerId, content, ttlSeconds}`，返回 `201 Created` + `TempItem` |
+| `POST` | `/api/texts` | 发送纯文本至房间公共暂存栏或精准定向群发给指定设备，JSON body `{room, senderId, senderName, targetPeerId, targetPeerIds, content, ttlSeconds}`，返回 `201 Created` + `TempItem` |
 | `GET` | `/api/codes/{code}` | 根据 6 位取件短码查询有效 `TempItem` 元数据 |
 | `GET` / `HEAD` | `/api/codes/{code}/download` | 根据 6 位取件短码直接触发文件下载（用于手机扫码直下） |
 | `POST` | `/api/pipes` | 发起零落盘内存管道直通邀请，JSON body `{room, senderId, senderName, targetPeerId, fileName, fileSize, mimeType}`，返回 `201 Created` + `{"pipe": PipeOffer, "uploadToken": "..."}` |
@@ -326,6 +330,7 @@ stateDiagram-v2
    - Toast 严格执行全局单例原地顶替（`.hig-toast-region` + `.hig-toast` + `data-updating`，最多 1 条、3000ms 自动消隐），且绝不对主题切换、Tab 切换等即时 UI 变更弹多余 Toast。
    - 所有纯图标按钮接入即时深色胶囊 `HigTooltip`（`[data-tooltip]` + `aria-label`，视口定位防裁剪）。
    - 房间暂存栏支持内容筛选并严格区分“初始无数据空状态”与“筛选无结果空状态（含一键清空筛选条件）”。
+   - **在线设备雷达多选精准群发**：设备卡片左上角提供标准 `.hig-checkbox` 复选框（多于 1 台设备时顶栏提供“全选设备 / 取消全选”），勾选 ≥ 1 台设备时底部居中浮出 `.hig-floating-bar.hig-glass` 批量操作条（`已选 N 台设备` + `[发送文件 (Primary)] [发送纯文本 (Secondary)] [清空选择 (Ghost)]`）。临时暂存模式下 1 次上传精准仅所选 N 人可见；零落盘直通模式下同时向所选 N 人并发发起独立直通管道（前端进度栏支持多路并发展示与独立取消）。
 
 ---
 

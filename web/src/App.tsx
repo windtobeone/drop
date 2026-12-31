@@ -82,6 +82,12 @@ function buildLanBaseUrls(info: ServerConfigInfo | null): string[] {
   return out;
 }
 
+function summarizePeerTargets(targets: PeerInfo[]): string {
+  if (targets.length === 0) return '';
+  if (targets.length === 1) return targets[0].displayName;
+  return `${targets[0].displayName} 等 ${targets.length} 台设备`;
+}
+
 export default function App() {
   const [info, setInfo] = useState<ServerConfigInfo | null>(null);
   const [room, setRoom] = useState<string>(getInitialRoom);
@@ -89,6 +95,7 @@ export default function App() {
   const [wsState, setWsState] = useState<WSState>('connecting');
   const [self, setSelf] = useState<PeerInfo | null>(null);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
   const [items, setItems] = useState<TempItem[]>([]);
   const [storage, setStorage] = useState<StorageUsage>({
     used: 0,
@@ -102,10 +109,10 @@ export default function App() {
   const [ttlSeconds, setTtlSeconds] = useState<number>(1800);
   const [maxDownloads, setMaxDownloads] = useState<number>(0);
 
-  const [incomingOffer, setIncomingOffer] = useState<ActivePipeTask | null>(null);
-  const [outgoingPipe, setOutgoingPipe] = useState<ActivePipeTask | null>(null);
+  const [incomingOffers, setIncomingOffers] = useState<ActivePipeTask[]>([]);
+  const [outgoingPipes, setOutgoingPipes] = useState<ActivePipeTask[]>([]);
   const [uploadTasks, setUploadTasks] = useState<TempUploadTask[]>([]);
-  const [textTargetPeer, setTextTargetPeer] = useState<PeerInfo | null>(null);
+  const [textTargetPeers, setTextTargetPeers] = useState<PeerInfo[]>([]);
   const [pickupItem, setPickupItem] = useState<TempItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TempItem | null>(null);
   const [deletingItem, setDeletingItem] = useState(false);
@@ -179,6 +186,7 @@ export default function App() {
   const handleChangeRoom = useCallback((nextRoom: string) => {
     const normalized = nextRoom.trim().toLowerCase() || 'lobby';
     setRoom(normalized);
+    setSelectedPeerIds([]);
     const url = new URL(window.location.href);
     if (normalized === 'lobby') {
       url.searchParams.delete('room');
@@ -188,28 +196,45 @@ export default function App() {
     window.history.replaceState({}, '', url.toString());
   }, []);
 
+  const handleToggleSelectPeer = useCallback((peerId: string) => {
+    setSelectedPeerIds((prev) =>
+      prev.includes(peerId) ? prev.filter((id) => id !== peerId) : [...prev, peerId]
+    );
+  }, []);
+
+  const handleSelectAllPeers = useCallback(() => {
+    const selfId = selfRef.current?.id;
+    setSelectedPeerIds(peers.filter((p) => p.id !== selfId).map((p) => p.id));
+  }, [peers]);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedPeerIds([]);
+  }, []);
+
   const startPipePush = useCallback((pipeId: string, uploadUrl: string) => {
     const file = pendingPipeFilesRef.current.get(pipeId);
     if (!file) return;
 
     const startedAt = performance.now();
-    setOutgoingPipe((prev) =>
-      prev && prev.id === pipeId ? { ...prev, status: 'streaming' } : prev
+    setOutgoingPipes((prev) =>
+      prev.map((task) => (task.id === pipeId ? { ...task, status: 'streaming' } : task))
     );
 
     const handle = streamPipeUpload(uploadUrl, file, (loaded, total) => {
       const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
       const speedBps = loaded / elapsedSec;
-      setOutgoingPipe((prev) =>
-        prev && prev.id === pipeId
-          ? {
-              ...prev,
-              status: 'streaming',
-              bytesTransferred: loaded,
-              totalBytes: total || file.size,
-              speedBps,
-            }
-          : prev
+      setOutgoingPipes((prev) =>
+        prev.map((task) =>
+          task.id === pipeId
+            ? {
+                ...task,
+                status: 'streaming',
+                bytesTransferred: loaded,
+                totalBytes: total || file.size,
+                speedBps,
+              }
+            : task
+        )
       );
     });
 
@@ -218,34 +243,38 @@ export default function App() {
       .then((res) => {
         pendingPipeFilesRef.current.delete(pipeId);
         activePipeUploadRef.current.delete(pipeId);
-        setOutgoingPipe((prev) =>
-          prev && prev.id === pipeId
-            ? {
-                ...prev,
-                status: 'completed',
-                bytesTransferred: res.bytesTransferred,
-              }
-            : prev
+        setOutgoingPipes((prev) =>
+          prev.map((task) =>
+            task.id === pipeId
+              ? {
+                  ...task,
+                  status: 'completed',
+                  bytesTransferred: res.bytesTransferred,
+                }
+              : task
+          )
         );
       })
       .catch((err: Error) => {
         pendingPipeFilesRef.current.delete(pipeId);
         activePipeUploadRef.current.delete(pipeId);
-        setOutgoingPipe((prev) => {
-          if (!prev || prev.id !== pipeId) return prev;
-          if (
-            prev.status === 'completed' ||
-            prev.status === 'rejected' ||
-            prev.status === 'cancelled'
-          ) {
-            return prev;
-          }
-          return {
-            ...prev,
-            status: 'failed',
-            reason: err.message,
-          };
-        });
+        setOutgoingPipes((prev) =>
+          prev.map((task) => {
+            if (task.id !== pipeId) return task;
+            if (
+              task.status === 'completed' ||
+              task.status === 'rejected' ||
+              task.status === 'cancelled'
+            ) {
+              return task;
+            }
+            return {
+              ...task,
+              status: 'failed',
+              reason: err.message,
+            };
+          })
+        );
       });
   }, []);
 
@@ -265,6 +294,7 @@ export default function App() {
             setSelf(p.self);
             setPeers(p.peers || []);
             setItems(p.items || []);
+            setSelectedPeerIds([]);
             if (p.storage) setStorage(p.storage);
             break;
           }
@@ -276,6 +306,7 @@ export default function App() {
           case 'peer_left': {
             const { id } = rawPayload as { id: string };
             setPeers((prev) => prev.filter((x) => x.id !== id));
+            setSelectedPeerIds((prev) => prev.filter((pid) => pid !== id));
             break;
           }
           case 'peer_updated': {
@@ -293,7 +324,9 @@ export default function App() {
               return [item, ...prev];
             });
             if (item.senderId !== selfRef.current?.id) {
-              const prefix = item.targetPeerId ? '收到定向发送的' : '房间收到新的';
+              const isTargeted =
+                Boolean(item.targetPeerId) || Boolean(item.targetPeerIds?.length);
+              const prefix = isTargeted ? '收到定向发送的' : '房间收到新的';
               notify(
                 `${prefix}${item.kind === 'text' ? '纯文本' : `文件“${item.name}”`}`,
                 'info'
@@ -323,15 +356,21 @@ export default function App() {
           }
           case 'pipe_offer': {
             const ev = rawPayload as PipeOfferEvent;
-            setIncomingOffer({
-              id: ev.pipe.id,
-              direction: 'incoming',
-              offer: ev.pipe,
-              downloadUrl: ev.downloadUrl,
-              status: 'waiting_accept',
-              bytesTransferred: 0,
-              totalBytes: ev.pipe.fileSize,
-              speedBps: 0,
+            setIncomingOffers((prev) => {
+              if (prev.some((x) => x.id === ev.pipe.id)) return prev;
+              return [
+                ...prev,
+                {
+                  id: ev.pipe.id,
+                  direction: 'incoming',
+                  offer: ev.pipe,
+                  downloadUrl: ev.downloadUrl,
+                  status: 'waiting_accept',
+                  bytesTransferred: 0,
+                  totalBytes: ev.pipe.fileSize,
+                  speedBps: 0,
+                },
+              ];
             });
             break;
           }
@@ -342,25 +381,29 @@ export default function App() {
           }
           case 'pipe_progress': {
             const ev = rawPayload as PipeProgressEvent;
-            setIncomingOffer((prev) =>
-              prev && prev.id === ev.id
-                ? {
-                    ...prev,
-                    status: 'streaming',
-                    bytesTransferred: ev.bytesTransferred,
-                    totalBytes: ev.totalBytes || prev.totalBytes,
-                  }
-                : prev
+            setIncomingOffers((prev) =>
+              prev.map((task) =>
+                task.id === ev.id
+                  ? {
+                      ...task,
+                      status: 'streaming',
+                      bytesTransferred: ev.bytesTransferred,
+                      totalBytes: ev.totalBytes || task.totalBytes,
+                    }
+                  : task
+              )
             );
-            setOutgoingPipe((prev) =>
-              prev && prev.id === ev.id
-                ? {
-                    ...prev,
-                    status: 'streaming',
-                    bytesTransferred: Math.max(prev.bytesTransferred, ev.bytesTransferred),
-                    totalBytes: ev.totalBytes || prev.totalBytes,
-                  }
-                : prev
+            setOutgoingPipes((prev) =>
+              prev.map((task) =>
+                task.id === ev.id
+                  ? {
+                      ...task,
+                      status: 'streaming',
+                      bytesTransferred: Math.max(task.bytesTransferred, ev.bytesTransferred),
+                      totalBytes: ev.totalBytes || task.totalBytes,
+                    }
+                  : task
+              )
             );
             break;
           }
@@ -368,15 +411,19 @@ export default function App() {
             const ev = rawPayload as PipeCompletedEvent;
             pendingPipeFilesRef.current.delete(ev.id);
             activePipeUploadRef.current.delete(ev.id);
-            setIncomingOffer((prev) =>
-              prev && prev.id === ev.id
-                ? { ...prev, status: 'completed', bytesTransferred: ev.bytesTransferred }
-                : prev
+            setIncomingOffers((prev) =>
+              prev.map((task) =>
+                task.id === ev.id
+                  ? { ...task, status: 'completed', bytesTransferred: ev.bytesTransferred }
+                  : task
+              )
             );
-            setOutgoingPipe((prev) =>
-              prev && prev.id === ev.id
-                ? { ...prev, status: 'completed', bytesTransferred: ev.bytesTransferred }
-                : prev
+            setOutgoingPipes((prev) =>
+              prev.map((task) =>
+                task.id === ev.id
+                  ? { ...task, status: 'completed', bytesTransferred: ev.bytesTransferred }
+                  : task
+              )
             );
             notify('零落盘直通传输已完成', 'success');
             break;
@@ -384,10 +431,10 @@ export default function App() {
           case 'pipe_rejected': {
             const ev = rawPayload as PipeRejectedEvent;
             pendingPipeFilesRef.current.delete(ev.id);
-            setOutgoingPipe((prev) =>
-              prev && prev.id === ev.id
-                ? { ...prev, status: 'rejected', reason: ev.reason }
-                : prev
+            setOutgoingPipes((prev) =>
+              prev.map((task) =>
+                task.id === ev.id ? { ...task, status: 'rejected', reason: ev.reason } : task
+              )
             );
             notify(ev.reason || '对方拒绝了直通传输', 'info');
             break;
@@ -400,15 +447,15 @@ export default function App() {
               activePipeUploadRef.current.delete(ev.id);
             }
             pendingPipeFilesRef.current.delete(ev.id);
-            setIncomingOffer((prev) =>
-              prev && prev.id === ev.id
-                ? { ...prev, status: ev.status, reason: ev.reason }
-                : prev
+            setIncomingOffers((prev) =>
+              prev.map((task) =>
+                task.id === ev.id ? { ...task, status: ev.status, reason: ev.reason } : task
+              )
             );
-            setOutgoingPipe((prev) =>
-              prev && prev.id === ev.id
-                ? { ...prev, status: ev.status, reason: ev.reason }
-                : prev
+            setOutgoingPipes((prev) =>
+              prev.map((task) =>
+                task.id === ev.id ? { ...task, status: ev.status, reason: ev.reason } : task
+              )
             );
             break;
           }
@@ -432,9 +479,13 @@ export default function App() {
     [notify]
   );
 
+  // Uploads 1 single file copy on the server even when targeting multiple selected peers
   const enqueueTempUploads = useCallback(
-    (files: File[], targetPeer?: PeerInfo) => {
+    (files: File[], targetPeers: PeerInfo[] = []) => {
       const currentSelf = selfRef.current;
+      const targetIds = targetPeers.map((p) => p.id);
+      const targetLabel = summarizePeerTargets(targetPeers);
+
       files.forEach((file) => {
         if (info && info.maxFileSize > 0 && file.size > info.maxFileSize) {
           notify(`无法上传“${file.name}”：超过单文件大小上限`, 'destructive');
@@ -448,7 +499,7 @@ export default function App() {
           room,
           senderId: currentSelf?.id || '',
           senderName: currentSelf?.displayName || '',
-          targetPeerId: targetPeer?.id,
+          targetPeerIds: targetIds.length > 0 ? targetIds : undefined,
           ttlSeconds,
           maxDownloads,
           onProgress: (loaded, total) => {
@@ -467,7 +518,7 @@ export default function App() {
           {
             id: taskId,
             fileName: file.name,
-            targetName: targetPeer?.displayName,
+            targetName: targetLabel || undefined,
             loaded: 0,
             total: file.size,
             speedBps: 0,
@@ -480,8 +531,8 @@ export default function App() {
             setUploadTasks((prev) => prev.filter((t) => t.id !== taskId));
             setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
             notify(
-              targetPeer
-                ? `已发送“${item.name}”给 ${targetPeer.displayName}`
+              targetLabel
+                ? `已精准发送“${item.name}”给 ${targetLabel}`
                 : `已投放“${item.name}”（取件码 #${item.code}）`,
               'success'
             );
@@ -495,33 +546,29 @@ export default function App() {
     [info, room, ttlSeconds, maxDownloads, notify]
   );
 
-  const handleSendFilesToPeer = useCallback(
-    async (peer: PeerInfo, files: File[]) => {
-      if (files.length === 0) return;
+  // Single or multi-peer send from PeerRadar:
+  // - Temp mode: single upload, strictly visible only to selected targets + sender
+  // - Pipe mode: concurrent independent zero-disk pipe offers to each selected peer
+  const handleSendFilesToPeers = useCallback(
+    async (targetPeers: PeerInfo[], files: File[]) => {
+      if (targetPeers.length === 0 || files.length === 0) return;
 
       if (transferMode === 'temp') {
-        enqueueTempUploads(files, peer);
+        enqueueTempUploads(files, targetPeers);
+        setSelectedPeerIds([]);
         return;
       }
 
       if (files.length > 1) {
-        notify('多文件批量发送已自动切换为临时暂存模式', 'info');
-        enqueueTempUploads(files, peer);
+        notify('多文件批量发送已自动切换为定向临时暂存模式（仅所选设备可见）', 'info');
+        enqueueTempUploads(files, targetPeers);
+        setSelectedPeerIds([]);
         return;
       }
 
       const file = files[0];
       if (info && info.maxFileSize > 0 && file.size > info.maxFileSize) {
         notify(`无法发送“${file.name}”：超过单文件大小上限`, 'destructive');
-        return;
-      }
-      if (
-        outgoingPipe &&
-        (outgoingPipe.status === 'waiting_accept' ||
-          outgoingPipe.status === 'waiting_upload' ||
-          outgoingPipe.status === 'streaming')
-      ) {
-        notify('当前已有正在进行的直通任务，请完成后再发起新传输', 'destructive');
         return;
       }
 
@@ -531,49 +578,79 @@ export default function App() {
         return;
       }
 
-      try {
-        const res = await createPipeOffer({
-          room,
-          senderId: currentSelf.id,
-          senderName: currentSelf.displayName,
-          targetPeerId: peer.id,
-          fileName: file.name,
-          fileSize: file.size,
-          mimeType: file.type || 'application/octet-stream',
-        });
+      const results = await Promise.allSettled(
+        targetPeers.map((peer) =>
+          createPipeOffer({
+            room,
+            senderId: currentSelf.id,
+            senderName: currentSelf.displayName,
+            targetPeerId: peer.id,
+            fileName: file.name,
+            fileSize: file.size,
+            mimeType: file.type || 'application/octet-stream',
+          })
+        )
+      );
 
-        pendingPipeFilesRef.current.set(res.pipe.id, file);
-        setOutgoingPipe({
-          id: res.pipe.id,
-          direction: 'outgoing',
-          offer: res.pipe,
-          status: 'waiting_accept',
-          bytesTransferred: 0,
-          totalBytes: file.size,
-          speedBps: 0,
-        });
-      } catch (err) {
-        notify((err as Error).message, 'destructive');
+      const createdTasks: ActivePipeTask[] = [];
+      let failedCount = 0;
+
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          const { pipe } = r.value;
+          pendingPipeFilesRef.current.set(pipe.id, file);
+          createdTasks.push({
+            id: pipe.id,
+            direction: 'outgoing',
+            offer: pipe,
+            status: 'waiting_accept',
+            bytesTransferred: 0,
+            totalBytes: file.size,
+            speedBps: 0,
+          });
+        } else {
+          failedCount += 1;
+        }
+      }
+
+      if (createdTasks.length > 0) {
+        setOutgoingPipes((prev) => [...createdTasks, ...prev]);
+        setSelectedPeerIds([]);
+        if (createdTasks.length > 1) {
+          notify(
+            failedCount > 0
+              ? `已向 ${createdTasks.length} 台设备发起并发直通（${failedCount} 台已离线）`
+              : `已向 ${createdTasks.length} 台设备并发发起零落盘直通邀请`,
+            'info'
+          );
+        }
+      } else if (failedCount > 0) {
+        notify('无法发起直通传输：所选设备当前均不在线', 'destructive');
       }
     },
-    [transferMode, enqueueTempUploads, info, outgoingPipe, room, notify]
+    [transferMode, enqueueTempUploads, info, room, notify]
   );
 
   const handleSendText = useCallback(
-    async (content: string, targetPeer?: PeerInfo) => {
+    async (content: string, targetPeers: PeerInfo[] = []) => {
       const currentSelf = selfRef.current;
+      const targetIds = targetPeers.map((p) => p.id);
+      const targetLabel = summarizePeerTargets(targetPeers);
       try {
         const item = await createTextSnippet({
           room,
           senderId: currentSelf?.id || '',
           senderName: currentSelf?.displayName || '',
-          targetPeerId: targetPeer?.id,
+          targetPeerIds: targetIds.length > 0 ? targetIds : undefined,
           content,
           ttlSeconds,
         });
         setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
+        if (targetIds.length > 0) {
+          setSelectedPeerIds([]);
+        }
         notify(
-          targetPeer ? `已发送纯文本给 ${targetPeer.displayName}` : '纯文本已发送到房间暂存栏',
+          targetLabel ? `已精准发送纯文本给 ${targetLabel}` : '纯文本已发送到房间暂存栏',
           'success'
         );
       } catch (err) {
@@ -645,15 +722,15 @@ export default function App() {
 
   const handleAcceptPipe = useCallback((task: ActivePipeTask) => {
     if (!task.downloadUrl) return;
-    setIncomingOffer((prev) =>
-      prev && prev.id === task.id ? { ...prev, status: 'waiting_upload' } : prev
+    setIncomingOffers((prev) =>
+      prev.map((x) => (x.id === task.id ? { ...x, status: 'waiting_upload' } : x))
     );
     triggerNativeDownload(task.downloadUrl);
   }, []);
 
   const handleRejectPipe = useCallback(
     async (task: ActivePipeTask) => {
-      setIncomingOffer(null);
+      setIncomingOffers((prev) => prev.filter((x) => x.id !== task.id));
       try {
         await rejectPipeOffer(task.id, selfRef.current?.id || '');
       } catch (err) {
@@ -677,9 +754,9 @@ export default function App() {
         // ignore already closed
       }
       if (task.direction === 'incoming') {
-        setIncomingOffer(null);
+        setIncomingOffers((prev) => prev.filter((x) => x.id !== task.id));
       } else {
-        setOutgoingPipe(null);
+        setOutgoingPipes((prev) => prev.filter((x) => x.id !== task.id));
       }
       notify('已取消直通传输', 'info');
     },
@@ -736,10 +813,14 @@ export default function App() {
             <PeerRadar
               self={self}
               peers={peers}
+              selectedPeerIds={selectedPeerIds}
               transferMode={transferMode}
               onChangeMode={handleChangeMode}
-              onSendFilesToPeer={(peer, files) => void handleSendFilesToPeer(peer, files)}
-              onOpenTextToPeer={setTextTargetPeer}
+              onToggleSelectPeer={handleToggleSelectPeer}
+              onSelectAllPeers={handleSelectAllPeers}
+              onClearSelection={handleClearSelection}
+              onSendFilesToPeers={(targets, files) => void handleSendFilesToPeers(targets, files)}
+              onOpenTextToPeers={setTextTargetPeers}
               onRenameSelf={handleRenameSelf}
               onOpenLanQr={openLanQr}
             />
@@ -773,22 +854,24 @@ export default function App() {
       </footer>
 
       <TransferModal
-        incomingOffer={incomingOffer}
-        outgoingPipe={outgoingPipe}
+        incomingOffers={incomingOffers}
+        outgoingPipes={outgoingPipes}
         uploadTasks={uploadTasks}
-        textTargetPeer={textTargetPeer}
+        textTargetPeers={textTargetPeers}
         pickupItem={pickupItem}
         deleteTarget={deleteTarget}
         deletingItem={deletingItem}
         onAcceptPipe={handleAcceptPipe}
         onRejectPipe={(task) => void handleRejectPipe(task)}
         onCancelPipe={(task) => void handleCancelPipe(task)}
-        onDismissPipe={(dir) => {
-          if (dir === 'incoming') setIncomingOffer(null);
-          else setOutgoingPipe(null);
-        }}
-        onCloseTextModal={() => setTextTargetPeer(null)}
-        onSubmitPeerText={(peer, content) => handleSendText(content, peer)}
+        onDismissIncoming={(pipeId) =>
+          setIncomingOffers((prev) => prev.filter((x) => x.id !== pipeId))
+        }
+        onDismissOutgoing={(pipeId) =>
+          setOutgoingPipes((prev) => prev.filter((x) => x.id !== pipeId))
+        }
+        onCloseTextModal={() => setTextTargetPeers([])}
+        onSubmitPeersText={(targets, content) => handleSendText(content, targets)}
         onClosePickup={() => setPickupItem(null)}
         onCopyText={(content) => {
           void copyTextSafe(content).then((ok) =>

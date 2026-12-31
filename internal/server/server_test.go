@@ -319,3 +319,210 @@ func TestEndToEndHTTPAndHTTPS(t *testing.T) {
 	}
 }
 
+func TestMultiTargetBroadcastAndConcurrentPipes(t *testing.T) {
+	cfg := newTestConfig(t)
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	httpClient := ts.Client()
+
+	// 4 peers in the same lobby: A sends to B & C only; D must see nothing.
+	wsA, peerA := dialWS(t, ts.URL, false, "room=lobby&name=Sender")
+	defer func() { _ = wsA.Close() }()
+	wsB, peerB := dialWS(t, ts.URL, false, "room=lobby&name=张三")
+	defer func() { _ = wsB.Close() }()
+	wsC, peerC := dialWS(t, ts.URL, false, "room=lobby&name=李四")
+	defer func() { _ = wsC.Close() }()
+	wsD, peerD := dialWS(t, ts.URL, false, "room=lobby&name=路人丁")
+	defer func() { _ = wsD.Close() }()
+
+	// Drain initial join frames on D so we can verify D receives NO item_added later.
+	waitForEvent(t, wsA, "peer_joined")
+
+	// 1. Multi-target temporary file upload (1 upload, 1 stored copy, only B & C + A visible)
+	fileData := []byte("confidential-for-B-and-C-only")
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	part, _ := mw.CreateFormFile("file", "group-doc.txt")
+	_, _ = part.Write(fileData)
+	_ = mw.Close()
+
+	req, _ := http.NewRequest(
+		http.MethodPost,
+		ts.URL+"/api/files?room=lobby&senderId="+peerA+"&targetPeerIds="+peerB+","+peerC+"&maxDownloads=2",
+		&bodyBuf,
+	)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := httpClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("multi-target upload failed: err=%v resp=%v", err, resp)
+	}
+	var item struct {
+		ID              string   `json:"id"`
+		TargetPeerIDs   []string `json:"targetPeerIds"`
+		TargetPeerNames []string `json:"targetPeerNames"`
+		DownloadURL     string   `json:"downloadUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&item); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if len(item.TargetPeerIDs) != 2 || len(item.TargetPeerNames) != 2 {
+		t.Fatalf("expected 2 target peers, got ids=%v names=%v", item.TargetPeerIDs, item.TargetPeerNames)
+	}
+
+	waitForEvent(t, wsB, "item_added")
+	waitForEvent(t, wsC, "item_added")
+
+	// Verify REST listing isolation for D
+	dListResp, err := httpClient.Get(ts.URL + "/api/rooms/lobby/items?peerId=" + peerD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dList struct {
+		Items []any `json:"items"`
+	}
+	_ = json.NewDecoder(dListResp.Body).Decode(&dList)
+	_ = dListResp.Body.Close()
+	if len(dList.Items) != 0 {
+		t.Fatalf("unselected peer D must see 0 items, got %d", len(dList.Items))
+	}
+
+	// Verify D received no item_added over WS within a short window
+	_ = wsD.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	for {
+		_, data, err := wsD.ReadMessage()
+		if err != nil {
+			break // timeout expected
+		}
+		var f wsFrame
+		if json.Unmarshal(data, &f) == nil && f.Type == "item_added" {
+			t.Fatalf("unselected peer D must not receive item_added over WS")
+		}
+	}
+
+	// 2. Multi-target pure text
+	txtBody, _ := json.Marshal(map[string]any{
+		"room":          "lobby",
+		"senderId":      peerA,
+		"targetPeerIds": []string{peerB, peerC},
+		"content":       "only for B and C",
+	})
+	txtResp, err := httpClient.Post(ts.URL+"/api/texts", "application/json", bytes.NewReader(txtBody))
+	if err != nil || txtResp.StatusCode != http.StatusCreated {
+		t.Fatalf("multi-target text failed: %v", err)
+	}
+	_ = txtResp.Body.Close()
+	waitForEvent(t, wsB, "item_added")
+	waitForEvent(t, wsC, "item_added")
+
+	// 3. Concurrent independent zero-disk pipes from A to both B and C simultaneously
+	payloadB := make([]byte, 256*1024+13)
+	payloadC := make([]byte, 256*1024+29)
+	_, _ = rand.Read(payloadB)
+	_, _ = rand.Read(payloadC)
+	sumB := sha256.Sum256(payloadB)
+	sumC := sha256.Sum256(payloadC)
+
+	createOffer := func(target string, name string, size int) string {
+		b, _ := json.Marshal(map[string]any{
+			"room":         "lobby",
+			"senderId":     peerA,
+			"targetPeerId": target,
+			"fileName":     name,
+			"fileSize":     size,
+		})
+		r, err := httpClient.Post(ts.URL+"/api/pipes", "application/json", bytes.NewReader(b))
+		if err != nil || r.StatusCode != http.StatusCreated {
+			t.Fatalf("create pipe for %s failed: %v", target, err)
+		}
+		var out struct {
+			Pipe struct {
+				ID string `json:"id"`
+			} `json:"pipe"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		_ = r.Body.Close()
+		return out.Pipe.ID
+	}
+
+	pipeIDB := createOffer(peerB, "b.bin", len(payloadB))
+	pipeIDC := createOffer(peerC, "c.bin", len(payloadC))
+
+	var evB, evC struct {
+		DownloadURL string `json:"downloadUrl"`
+	}
+	_ = json.Unmarshal(waitForEvent(t, wsB, "pipe_offer"), &evB)
+	_ = json.Unmarshal(waitForEvent(t, wsC, "pipe_offer"), &evC)
+
+	dlBCh := make(chan []byte, 1)
+	dlCCh := make(chan []byte, 1)
+	go func() {
+		r, err := httpClient.Get(ts.URL + evB.DownloadURL)
+		if err != nil {
+			t.Errorf("dl B failed: %v", err)
+			return
+		}
+		defer func() { _ = r.Body.Close() }()
+		b, _ := io.ReadAll(r.Body)
+		dlBCh <- b
+	}()
+	go func() {
+		r, err := httpClient.Get(ts.URL + evC.DownloadURL)
+		if err != nil {
+			t.Errorf("dl C failed: %v", err)
+			return
+		}
+		defer func() { _ = r.Body.Close() }()
+		b, _ := io.ReadAll(r.Body)
+		dlCCh <- b
+	}()
+
+	// Collect both pipe_ready frames on A and stream both payloads concurrently
+	readyURLs := make(map[string]string)
+	for len(readyURLs) < 2 {
+		raw := waitForEvent(t, wsA, "pipe_ready")
+		var rEv struct {
+			ID        string `json:"id"`
+			UploadURL string `json:"uploadUrl"`
+		}
+		_ = json.Unmarshal(raw, &rEv)
+		readyURLs[rEv.ID] = rEv.UploadURL
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+readyURLs[pipeIDB], bytes.NewReader(payloadB))
+		r, err := httpClient.Do(req)
+		if err == nil {
+			_ = r.Body.Close()
+		}
+		errCh <- err
+	}()
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+readyURLs[pipeIDC], bytes.NewReader(payloadC))
+		r, err := httpClient.Do(req)
+		if err == nil {
+			_ = r.Body.Close()
+		}
+		errCh <- err
+	}()
+
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent pipe upload failed: %v", err)
+		}
+	}
+	if sha256.Sum256(<-dlBCh) != sumB {
+		t.Fatalf("pipe B SHA256 mismatch")
+	}
+	if sha256.Sum256(<-dlCCh) != sumC {
+		t.Fatalf("pipe C SHA256 mismatch")
+	}
+}
+

@@ -35,6 +35,8 @@ export interface TempItem {
   senderId: string;
   senderName: string;
   targetPeerId: string;
+  targetPeerIds?: string[];
+  targetPeerNames?: string[];
   createdAt: string;
   expiresAt: string;
   maxDownloads: number;

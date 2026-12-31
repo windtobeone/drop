@@ -52,28 +52,13 @@ func New(cfg *config.Config) (*Server, error) {
 		cfg.CleanOnStart,
 		storage.Callbacks{
 			OnItemRemoved: func(item storage.TempItem, reason string) {
-				payload := map[string]string{
+				s.dispatchItemEvent(item, "item_removed", map[string]string{
 					"id":     item.ID,
 					"reason": reason,
-				}
-				if item.TargetPeerID != "" {
-					h.SendToPeer(item.TargetPeerID, "item_removed", payload)
-					if item.SenderID != "" && item.SenderID != item.TargetPeerID {
-						h.SendToPeer(item.SenderID, "item_removed", payload)
-					}
-					return
-				}
-				h.BroadcastRoom(item.Room, "item_removed", payload, "")
+				})
 			},
 			OnItemUpdated: func(item storage.TempItem) {
-				if item.TargetPeerID != "" {
-					h.SendToPeer(item.TargetPeerID, "item_updated", item)
-					if item.SenderID != "" && item.SenderID != item.TargetPeerID {
-						h.SendToPeer(item.SenderID, "item_updated", item)
-					}
-					return
-				}
-				h.BroadcastRoom(item.Room, "item_updated", item, "")
+				s.dispatchItemEvent(item, "item_updated", item)
 			},
 			OnStorageUpdated: func(used, max int64) {
 				h.BroadcastAll("storage_updated", map[string]int64{

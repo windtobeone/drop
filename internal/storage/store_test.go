@@ -214,3 +214,38 @@ func TestStoreExpirationAndTextVisibility(t *testing.T) {
 	}
 }
 
+func TestStoreMultiTargetVisibility(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 1024, 4096, 30*time.Minute, 24*time.Hour, true, Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	item, err := store.SaveFile(context.Background(), SaveFileParams{
+		Room:            "lobby",
+		FileName:        "team-only.bin",
+		SenderID:        "p_sender",
+		SenderName:      "Sender",
+		TargetPeerIDs:   []string{"p_b", "p_c", "p_b"}, // duplicates should be collapsed
+		TargetPeerNames: []string{"Bob", "Carol"},
+	}, bytes.NewReader([]byte("secret-group-payload")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(item.TargetPeerIDs) != 2 {
+		t.Fatalf("expected 2 deduplicated targets, got %v", item.TargetPeerIDs)
+	}
+	if item.TargetPeerID != "" {
+		t.Fatalf("multi-target item should leave legacy single TargetPeerID empty, got %q", item.TargetPeerID)
+	}
+
+	for _, allowed := range []string{"p_sender", "p_b", "p_c"} {
+		if got := store.ListVisible("lobby", allowed); len(got) != 1 {
+			t.Fatalf("peer %s should see multi-target item, got %d", allowed, len(got))
+		}
+	}
+	if got := store.ListVisible("lobby", "p_outsider"); len(got) != 0 {
+		t.Fatalf("outsider must not see multi-target item, got %d", len(got))
+	}
+}
+

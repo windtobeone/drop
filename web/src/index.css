@@ -32,6 +32,11 @@ body,
   }
 }
 
+.drop-peer-tile[data-selected="true"] {
+  background-color: var(--hig-accent-subtle);
+  border-color: var(--hig-accent);
+}
+
 .drop-peer-tile[data-drag-over="true"] {
   background-color: var(--hig-accent-subtle);
   border-color: var(--hig-accent);
