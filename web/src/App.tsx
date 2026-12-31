@@ -52,7 +52,31 @@ import { HigTooltip } from './components/HigTooltip';
 const LS_NAME_KEY = 'drop.displayName';
 const LS_THEME_KEY = 'drop.theme';
 const LS_MODE_KEY = 'drop.transferMode';
+const LS_VISIBILITY_KEY = 'drop.composerVisibility';
+const LS_DELETE_TOKENS_KEY = 'drop.deleteTokens';
 const SS_PEER_ID_KEY = 'drop.tabPeerId';
+
+function loadDeleteTokens(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(LS_DELETE_TOKENS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, string>;
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+  return {};
+}
+
+function saveDeleteTokens(map: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(LS_DELETE_TOKENS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 async function runWithConcurrency<T>(
   items: T[],
@@ -134,6 +158,11 @@ export default function App() {
   });
   const [ttlSeconds, setTtlSeconds] = useState<number>(1800);
   const [maxDownloads, setMaxDownloads] = useState<number>(0);
+  const [composerVisibility, setComposerVisibility] = useState<'public' | 'code'>(() => {
+    const saved = window.localStorage.getItem(LS_VISIBILITY_KEY);
+    return saved === 'code' ? 'code' : 'public';
+  });
+  const [ownedDeleteTokens, setOwnedDeleteTokens] = useState<Record<string, string>>(loadDeleteTokens);
 
   const [incomingOffers, setIncomingOffers] = useState<ActivePipeTask[]>([]);
   const [outgoingPipes, setOutgoingPipes] = useState<ActivePipeTask[]>([]);
@@ -142,6 +171,7 @@ export default function App() {
   const [batchZip, setBatchZip] = useState<BatchZipResult | null>(null);
   const [textTargetPeers, setTextTargetPeers] = useState<PeerInfo[]>([]);
   const [pickupItem, setPickupItem] = useState<TempItem | null>(null);
+  const [createdPrivateItem, setCreatedPrivateItem] = useState<TempItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TempItem | null>(null);
   const [deletingItem, setDeletingItem] = useState(false);
 
@@ -225,6 +255,30 @@ export default function App() {
     document.documentElement.classList.toggle('dark', dark);
     window.localStorage.setItem(LS_THEME_KEY, themeValue);
   }, [dark]);
+
+  const rememberDeleteToken = useCallback((itemId: string, token?: string) => {
+    if (!token) return;
+    setOwnedDeleteTokens((prev) => {
+      const next = { ...prev, [itemId]: token };
+      saveDeleteTokens(next);
+      return next;
+    });
+  }, []);
+
+  const forgetDeleteToken = useCallback((itemId: string) => {
+    setOwnedDeleteTokens((prev) => {
+      if (!(itemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      saveDeleteTokens(next);
+      return next;
+    });
+  }, []);
+
+  const handleChangeVisibility = useCallback((v: 'public' | 'code') => {
+    setComposerVisibility(v);
+    window.localStorage.setItem(LS_VISIBILITY_KEY, v);
+  }, []);
 
   const handleChangeMode = useCallback((mode: TransferMode) => {
     setTransferMode(mode);
@@ -409,6 +463,7 @@ export default function App() {
           case 'item_removed': {
             const { id, reason } = rawPayload as { id: string; reason: string };
             setItems((prev) => prev.filter((x) => x.id !== id));
+            forgetDeleteToken(id);
             if (reason === 'burned') {
               notify('文件已达下载次数上限并自动销毁', 'info');
             } else if (reason === 'evicted') {
@@ -545,7 +600,7 @@ export default function App() {
       client.close();
       wsRef.current = null;
     };
-  }, [room, notify, startPipePush]);
+  }, [room, notify, startPipePush, forgetDeleteToken]);
 
   const handleRenameSelf = useCallback(
     (name: string) => {
@@ -561,15 +616,22 @@ export default function App() {
     (
       files: File[],
       targetPeers: PeerInfo[] = [],
-      overrides?: { maxDownloads?: number; successNote?: string }
+      overrides?: {
+        maxDownloads?: number;
+        successNote?: string;
+        visibility?: 'public' | 'code';
+        customCode?: string;
+      }
     ) => {
       const currentSelf = selfRef.current;
       const targetIds = targetPeers.map((p) => p.id);
       const targetLabel = summarizePeerTargets(targetPeers);
       const effectiveMaxDownloads =
         overrides?.maxDownloads !== undefined ? overrides.maxDownloads : maxDownloads;
+      const effectiveVisibility = targetIds.length > 0 ? undefined : overrides?.visibility;
+      const showReceipt = effectiveVisibility === 'code' && files.length === 1;
 
-      files.forEach((file) => {
+      files.forEach((file, idx) => {
         if (info && info.maxFileSize > 0 && file.size > info.maxFileSize) {
           notify(`无法上传“${file.name}”：超过单文件大小上限`, 'destructive');
           return;
@@ -582,6 +644,8 @@ export default function App() {
           room,
           senderId: currentSelf?.id || '',
           senderName: currentSelf?.displayName || '',
+          visibility: effectiveVisibility,
+          customCode: idx === 0 && files.length === 1 ? overrides?.customCode : undefined,
           targetPeerIds: targetIds.length > 0 ? targetIds : undefined,
           ttlSeconds,
           maxDownloads: effectiveMaxDownloads,
@@ -601,7 +665,8 @@ export default function App() {
           {
             id: taskId,
             fileName: file.name,
-            targetName: targetLabel || undefined,
+            targetName:
+              targetLabel || (effectiveVisibility === 'code' ? '私密取件柜' : undefined),
             loaded: 0,
             total: file.size,
             speedBps: 0,
@@ -612,13 +677,22 @@ export default function App() {
         handle.promise
           .then((item) => {
             setUploadTasks((prev) => prev.filter((t) => t.id !== taskId));
-            setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
+            rememberDeleteToken(item.id, item.deleteToken);
+            const cleanItem: TempItem = { ...item, deleteToken: undefined };
+            setItems((prev) =>
+              prev.some((x) => x.id === cleanItem.id) ? prev : [cleanItem, ...prev]
+            );
+            if (showReceipt) {
+              setCreatedPrivateItem(cleanItem);
+            }
             notify(
               overrides?.successNote
                 ? overrides.successNote
                 : targetLabel
                   ? `已精准发送“${item.name}”给 ${targetLabel}`
-                  : `已投放“${item.name}”（取件码 #${item.code}）`,
+                  : effectiveVisibility === 'code'
+                    ? `已存入私密取件柜（取件码 #${item.code}）`
+                    : `已公开投放“${item.name}”（取件码 #${item.code}）`,
               'success'
             );
           })
@@ -628,7 +702,7 @@ export default function App() {
           });
       });
     },
-    [info, room, ttlSeconds, maxDownloads, notify]
+    [info, room, ttlSeconds, maxDownloads, notify, rememberDeleteToken]
   );
 
   // Single or multi-peer, single or multi-file send from PeerRadar:
@@ -800,32 +874,51 @@ export default function App() {
   );
 
   const handleSendText = useCallback(
-    async (content: string, targetPeers: PeerInfo[] = []) => {
+    async (
+      content: string,
+      targetPeers: PeerInfo[] = [],
+      opts?: { visibility?: 'public' | 'code'; customCode?: string }
+    ) => {
       const currentSelf = selfRef.current;
       const targetIds = targetPeers.map((p) => p.id);
       const targetLabel = summarizePeerTargets(targetPeers);
+      const effectiveVisibility = targetIds.length > 0 ? undefined : opts?.visibility;
       try {
         const item = await createTextSnippet({
           room,
           senderId: currentSelf?.id || '',
           senderName: currentSelf?.displayName || '',
+          visibility: effectiveVisibility,
+          code: targetIds.length === 0 ? opts?.customCode : undefined,
           targetPeerIds: targetIds.length > 0 ? targetIds : undefined,
           content,
           ttlSeconds,
         });
-        setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
+        rememberDeleteToken(item.id, item.deleteToken);
+        const cleanItem: TempItem = { ...item, deleteToken: undefined };
+        setItems((prev) =>
+          prev.some((x) => x.id === cleanItem.id) ? prev : [cleanItem, ...prev]
+        );
         if (targetIds.length > 0) {
           setSelectedPeerIds([]);
         }
+        if (effectiveVisibility === 'code') {
+          setCreatedPrivateItem(cleanItem);
+        }
         notify(
-          targetLabel ? `已精准发送纯文本给 ${targetLabel}` : '纯文本已发送到房间暂存栏',
+          targetLabel
+            ? `已精准发送纯文本给 ${targetLabel}`
+            : effectiveVisibility === 'code'
+              ? `私密文本已寄存（取件码 #${item.code}）`
+              : '纯文本已公开发送到房间暂存栏',
           'success'
         );
       } catch (err) {
         notify((err as Error).message, 'destructive');
+        throw err;
       }
     },
-    [room, ttlSeconds, notify]
+    [room, ttlSeconds, notify, rememberDeleteToken]
   );
 
   useEffect(() => {
@@ -845,26 +938,33 @@ export default function App() {
       const pastedFiles = Array.from(cd.files || []);
       if (pastedFiles.length > 0) {
         e.preventDefault();
-        enqueueTempUploads(pastedFiles);
+        enqueueTempUploads(pastedFiles, [], { visibility: composerVisibility });
         return;
       }
 
       const text = cd.getData('text/plain');
       if (text && text.trim()) {
         e.preventDefault();
-        void handleSendText(text);
+        void handleSendText(text, [], { visibility: composerVisibility }).catch(() => {});
       }
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [enqueueTempUploads, handleSendText]);
+  }, [enqueueTempUploads, handleSendText, composerVisibility]);
+
+  const canDeleteItem = useCallback(
+    (item: TempItem) =>
+      Boolean(ownedDeleteTokens[item.id] || (self?.id && item.senderId === self.id)),
+    [ownedDeleteTokens, self?.id]
+  );
 
   const handleConfirmDelete = useCallback(
     async (item: TempItem) => {
       setDeletingItem(true);
       try {
-        await deleteTempItem(item.id, room);
+        await deleteTempItem(item.id, room, ownedDeleteTokens[item.id], selfRef.current?.id);
         setItems((prev) => prev.filter((x) => x.id !== item.id));
+        forgetDeleteToken(item.id);
         setDeleteTarget(null);
         notify('暂存条目已销毁', 'success');
       } catch (err) {
@@ -873,7 +973,7 @@ export default function App() {
         setDeletingItem(false);
       }
     },
-    [room, notify]
+    [room, ownedDeleteTokens, forgetDeleteToken, notify]
   );
 
   const handleLookupCode = useCallback(
@@ -1338,16 +1438,23 @@ export default function App() {
               maxFileSize={info?.maxFileSize ?? 5 * 1024 * 1024 * 1024}
               ttlSeconds={ttlSeconds}
               maxDownloads={maxDownloads}
+              visibility={composerVisibility}
               onChangeTtl={setTtlSeconds}
               onChangeMaxDownloads={setMaxDownloads}
-              onUploadRoomFiles={(files) => enqueueTempUploads(files)}
-              onSendRoomText={(content) => handleSendText(content)}
+              onChangeVisibility={handleChangeVisibility}
+              onUploadRoomFiles={(files, customCode) =>
+                enqueueTempUploads(files, [], { visibility: composerVisibility, customCode })
+              }
+              onSendRoomText={(content, customCode) =>
+                handleSendText(content, [], { visibility: composerVisibility, customCode })
+              }
               onLookupCode={handleLookupCode}
             />
 
             <RoomFeed
               items={items}
               selfId={self?.id || ''}
+              canDeleteItem={canDeleteItem}
               onRequestDelete={setDeleteTarget}
               onShowItemQr={openItemQr}
               onNotify={notify}
@@ -1366,6 +1473,7 @@ export default function App() {
         uploadTasks={uploadTasks}
         textTargetPeers={textTargetPeers}
         pickupItem={pickupItem}
+        createdPrivateItem={createdPrivateItem}
         deleteTarget={deleteTarget}
         deletingItem={deletingItem}
         isMobileDevice={(self?.deviceType || detectLocalDeviceType()) !== 'desktop'}
@@ -1390,10 +1498,20 @@ export default function App() {
         onCloseTextModal={() => setTextTargetPeers([])}
         onSubmitPeersText={(targets, content) => handleSendText(content, targets)}
         onClosePickup={() => setPickupItem(null)}
+        onCloseCreatedPrivate={() => setCreatedPrivateItem(null)}
+        onShowPrivateItemQr={openItemQr}
         onCopyText={(content) => {
           void copyTextSafe(content).then((ok) =>
             notify(
               ok ? '已复制文本内容' : '无法写入剪贴板，请手动复制',
+              ok ? 'success' : 'destructive'
+            )
+          );
+        }}
+        onCopyCode={(code) => {
+          void copyTextSafe(code).then((ok) =>
+            notify(
+              ok ? `已复制取件码 #${code}` : '无法写入剪贴板，请手动复制',
               ok ? 'success' : 'destructive'
             )
           );

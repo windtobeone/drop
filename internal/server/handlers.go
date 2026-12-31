@@ -92,11 +92,24 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	room := hub.NormalizeRoom(q.Get("room"))
 	senderID := strings.TrimSpace(q.Get("senderId"))
 	senderName := hub.SanitizeDisplayName(q.Get("senderName"))
+	visibility := strings.TrimSpace(q.Get("visibility"))
+	customCode := strings.TrimSpace(q.Get("code"))
 	targetPeerID := strings.TrimSpace(q.Get("targetPeerId"))
 	rawTargetPeerIDs := parseCSVList(q.Get("targetPeerIds"))
 	ttlSeconds := parseIntDefault(q.Get("ttlSeconds"), 0)
 	maxDownloads := parseIntDefault(q.Get("maxDownloads"), 0)
 	queryFileName := q.Get("fileName")
+
+	if err := s.store.CheckCodeAvailable(customCode); err != nil {
+		if errors.Is(err, storage.ErrInvalidCode) {
+			writeError(w, http.StatusBadRequest, "INVALID_CODE", "自定义取件码需为 4–8 位字母或数字")
+			return
+		}
+		if errors.Is(err, storage.ErrCodeInUse) {
+			writeError(w, http.StatusConflict, "CODE_IN_USE", "该取件码已被占用，请更换或留空自动生成")
+			return
+		}
+	}
 
 	if senderName == "" && senderID != "" {
 		if p, ok := s.hub.GetPeer(senderID); ok {
@@ -189,6 +202,14 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 				if q.Get("maxDownloads") == "" {
 					maxDownloads = parseIntDefault(val, 0)
 				}
+			case "visibility":
+				if visibility == "" && val != "" {
+					visibility = val
+				}
+			case "code":
+				if customCode == "" && val != "" {
+					customCode = val
+				}
 			}
 		}
 		if fileReader == nil {
@@ -232,6 +253,8 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		MimeType:        mimeType,
 		SenderID:        senderID,
 		SenderName:      senderName,
+		Visibility:      visibility,
+		CustomCode:      customCode,
 		TargetPeerIDs:   targetIDs,
 		TargetPeerNames: targetNames,
 		TTL:             ttl,
@@ -239,6 +262,10 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	}, fileReader)
 	if err != nil {
 		switch {
+		case errors.Is(err, storage.ErrInvalidCode):
+			writeError(w, http.StatusBadRequest, "INVALID_CODE", "自定义取件码需为 4–8 位字母或数字")
+		case errors.Is(err, storage.ErrCodeInUse):
+			writeError(w, http.StatusConflict, "CODE_IN_USE", "该取件码已被占用，请更换或留空自动生成")
 		case errors.Is(err, storage.ErrFileTooLarge):
 			writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
 		case errors.Is(err, storage.ErrStorageFull):
@@ -332,7 +359,17 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	if room != "" {
 		room = hub.NormalizeRoom(room)
 	}
-	if err := s.store.Delete(id, room); err != nil {
+	deleteToken := strings.TrimSpace(r.Header.Get("X-Delete-Token"))
+	if deleteToken == "" {
+		deleteToken = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	peerID := strings.TrimSpace(r.URL.Query().Get("peerId"))
+
+	if err := s.store.Delete(id, room, deleteToken, peerID); err != nil {
+		if errors.Is(err, storage.ErrForbidden) {
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "仅发送者本人可销毁该暂存条目")
+			return
+		}
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "条目不存在或已被清理")
 		return
 	}
@@ -347,6 +384,8 @@ func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 		Room          string   `json:"room"`
 		SenderID      string   `json:"senderId"`
 		SenderName    string   `json:"senderName"`
+		Visibility    string   `json:"visibility"`
+		Code          string   `json:"code"`
 		TargetPeerID  string   `json:"targetPeerId"`
 		TargetPeerIDs []string `json:"targetPeerIds"`
 		Content       string   `json:"content"`
@@ -389,12 +428,18 @@ func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 		Content:         body.Content,
 		SenderID:        strings.TrimSpace(body.SenderID),
 		SenderName:      senderName,
+		Visibility:      body.Visibility,
+		CustomCode:      body.Code,
 		TargetPeerIDs:   targetIDs,
 		TargetPeerNames: targetNames,
 		TTL:             ttl,
 	})
 	if err != nil {
 		switch {
+		case errors.Is(err, storage.ErrInvalidCode):
+			writeError(w, http.StatusBadRequest, "INVALID_CODE", "自定义取件码需为 4–8 位字母或数字")
+		case errors.Is(err, storage.ErrCodeInUse):
+			writeError(w, http.StatusConflict, "CODE_IN_USE", "该取件码已被占用，请更换或留空自动生成")
 		case errors.Is(err, storage.ErrEmptyText):
 			writeError(w, http.StatusBadRequest, "EMPTY_TEXT", "文本内容不能为空")
 		case errors.Is(err, storage.ErrTextTooLarge):
@@ -624,10 +669,17 @@ func (s *Server) handleUploadPipe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) notifyItemAdded(item storage.TempItem) {
+	item.DeleteToken = "" // Never broadcast private deleteToken over WebSocket
 	s.dispatchItemEvent(item, "item_added", item)
 }
 
 func (s *Server) dispatchItemEvent(item storage.TempItem, eventType string, payload any) {
+	if item.IsCodePrivate() {
+		if item.SenderID != "" {
+			s.hub.SendToPeer(item.SenderID, eventType, payload)
+		}
+		return
+	}
 	if item.IsTargeted() {
 		recipients := make(map[string]struct{})
 		for _, id := range item.EffectiveTargetPeerIDs() {

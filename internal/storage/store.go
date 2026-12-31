@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -22,6 +23,10 @@ const (
 	MaxTextsPerRoom   = 100
 	shortCodeAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 	shortCodeLength   = 6
+
+	VisibilityPublic   = "public"
+	VisibilityCode     = "code"
+	VisibilityTargeted = "targeted"
 )
 
 var (
@@ -32,6 +37,9 @@ var (
 	ErrTextTooLarge = errors.New("text exceeds maximum size (1MB)")
 	ErrEmptyText    = errors.New("text content cannot be empty")
 	ErrNotAFile     = errors.New("item is not a file")
+	ErrForbidden    = errors.New("only the sender can delete this item")
+	ErrInvalidCode  = errors.New("custom pickup code must be 4 to 8 letters or digits")
+	ErrCodeInUse    = errors.New("pickup code is already in use")
 )
 
 // TempItem represents a temporary stored file or in-memory text snippet.
@@ -39,7 +47,8 @@ type TempItem struct {
 	ID              string    `json:"id"`
 	Code            string    `json:"code"`
 	Room            string    `json:"room"`
-	Kind            string    `json:"kind"` // "file" | "text"
+	Visibility      string    `json:"visibility"` // "public" | "code" | "targeted"
+	Kind            string    `json:"kind"`       // "file" | "text"
 	Name            string    `json:"name"`
 	MimeType        string    `json:"mimeType"`
 	Size            int64     `json:"size"`
@@ -54,6 +63,7 @@ type TempItem struct {
 	MaxDownloads    int       `json:"maxDownloads"`
 	DownloadCount   int       `json:"downloadCount"`
 	DownloadURL     string    `json:"downloadUrl"`
+	DeleteToken     string    `json:"deleteToken,omitempty"`
 }
 
 // EffectiveTargetPeerIDs returns the deduplicated list of target peer IDs for this item.
@@ -63,11 +73,19 @@ func (t TempItem) EffectiveTargetPeerIDs() []string {
 
 // IsTargeted reports whether the item is restricted to specific recipient peers.
 func (t TempItem) IsTargeted() bool {
-	return len(t.TargetPeerIDs) > 0 || strings.TrimSpace(t.TargetPeerID) != ""
+	return t.Visibility == VisibilityTargeted || len(t.TargetPeerIDs) > 0 || strings.TrimSpace(t.TargetPeerID) != ""
+}
+
+// IsCodePrivate reports whether the item is hidden from other peers unless looked up by pickup code.
+func (t TempItem) IsCodePrivate() bool {
+	return t.Visibility == VisibilityCode
 }
 
 // IsVisibleTo reports whether peerID is allowed to see this item in room listings.
 func (t TempItem) IsVisibleTo(peerID string) bool {
+	if t.IsCodePrivate() {
+		return peerID != "" && t.SenderID != "" && t.SenderID == peerID
+	}
 	if !t.IsTargeted() {
 		return true
 	}
@@ -92,6 +110,8 @@ type SaveFileParams struct {
 	MimeType        string
 	SenderID        string
 	SenderName      string
+	Visibility      string
+	CustomCode      string
 	TargetPeerID    string
 	TargetPeerIDs   []string
 	TargetPeerNames []string
@@ -105,6 +125,8 @@ type SaveTextParams struct {
 	Content         string
 	SenderID        string
 	SenderName      string
+	Visibility      string
+	CustomCode      string
 	TargetPeerID    string
 	TargetPeerIDs   []string
 	TargetPeerNames []string
@@ -121,6 +143,7 @@ type Callbacks struct {
 type storedEntry struct {
 	item            TempItem
 	filePath        string
+	deleteToken     string
 	activeDownloads int
 	deleted         bool
 }
@@ -174,8 +197,55 @@ func (s *Store) StorageUsage() (used, max int64) {
 	return s.usedStorage, s.maxStorage
 }
 
+// SanitizeCustomCode validates an optional custom pickup code (4..8 ASCII letters/digits).
+func SanitizeCustomCode(raw string) (string, error) {
+	norm := strings.ToUpper(strings.TrimSpace(raw))
+	if norm == "" {
+		return "", nil
+	}
+	if len(norm) < 4 || len(norm) > 8 {
+		return "", ErrInvalidCode
+	}
+	for _, r := range norm {
+		if !((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z')) {
+			return "", ErrInvalidCode
+		}
+	}
+	return norm, nil
+}
+
+// CheckCodeAvailable validates a custom pickup code and verifies it is not currently in use.
+func (s *Store) CheckCodeAvailable(raw string) error {
+	norm, err := SanitizeCustomCode(raw)
+	if err != nil || norm == "" {
+		return err
+	}
+	now := time.Now().UTC()
+	var toRemoveFiles []string
+	var removedEvents []removedEvent
+
+	s.mu.Lock()
+	toRemoveFiles, removedEvents = s.purgeExpiredLocked(now)
+	_, inUse := s.byCode[norm]
+	used, max := s.usedStorage, s.maxStorage
+	s.mu.Unlock()
+
+	if len(toRemoveFiles) > 0 || len(removedEvents) > 0 {
+		s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, len(toRemoveFiles) > 0)
+	}
+	if inUse {
+		return ErrCodeInUse
+	}
+	return nil
+}
+
 // SaveFile streams reader directly to disk, enforcing single-file and total-storage quotas.
 func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.Reader) (*TempItem, error) {
+	customCode, err := SanitizeCustomCode(params.CustomCode)
+	if err != nil {
+		return nil, err
+	}
+
 	id := generateID("f_")
 	partPath := filepath.Join(s.dataDir, id+".part")
 	finalPath := filepath.Join(s.dataDir, id)
@@ -255,6 +325,15 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 		}
 	}
 
+	if customCode != "" {
+		if _, exists := s.byCode[customCode]; exists {
+			used, max := s.usedStorage, s.maxStorage
+			s.mu.Unlock()
+			s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, len(toRemoveFiles) > 0)
+			return nil, ErrCodeInUse
+		}
+	}
+
 	if err := os.Rename(partPath, finalPath); err != nil {
 		used, max := s.usedStorage, s.maxStorage
 		s.mu.Unlock()
@@ -268,12 +347,18 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 	if len(targetIDs) == 1 {
 		primaryTarget = targetIDs[0]
 	}
+	visibility := normalizeVisibility(params.Visibility, len(targetIDs) > 0)
 
-	code := s.generateUniqueCodeLocked()
+	code := customCode
+	if code == "" {
+		code = s.generateUniqueCodeLocked()
+	}
+	deleteToken := generateToken()
 	item := TempItem{
 		ID:              id,
 		Code:            code,
 		Room:            params.Room,
+		Visibility:      visibility,
 		Kind:            "file",
 		Name:            cleanName,
 		MimeType:        mimeType,
@@ -291,8 +376,9 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 	}
 
 	s.entries[id] = &storedEntry{
-		item:     item,
-		filePath: finalPath,
+		item:        item,
+		filePath:    finalPath,
+		deleteToken: deleteToken,
 	}
 	s.byCode[code] = id
 	s.usedStorage += written
@@ -301,6 +387,7 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 
 	s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, true)
 	out := item
+	out.DeleteToken = deleteToken
 	return &out, nil
 }
 
@@ -311,6 +398,10 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 	}
 	if len(params.Content) > MaxTextSize {
 		return nil, ErrTextTooLarge
+	}
+	customCode, err := SanitizeCustomCode(params.CustomCode)
+	if err != nil {
+		return nil, err
 	}
 
 	now := time.Now().UTC()
@@ -327,6 +418,15 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 	toRemoveFiles = append(toRemoveFiles, expFiles...)
 	removedEvents = append(removedEvents, expEvents...)
 
+	if customCode != "" {
+		if _, exists := s.byCode[customCode]; exists {
+			used, max := s.usedStorage, s.maxStorage
+			s.mu.Unlock()
+			s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, len(toRemoveFiles) > 0)
+			return nil, ErrCodeInUse
+		}
+	}
+
 	// Bound per-room in-memory text count to prevent unbounded RAM growth.
 	evTextEvents := s.enforceRoomTextLimitLocked(params.Room, MaxTextsPerRoom-1)
 	removedEvents = append(removedEvents, evTextEvents...)
@@ -336,12 +436,18 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 	if len(targetIDs) == 1 {
 		primaryTarget = targetIDs[0]
 	}
+	visibility := normalizeVisibility(params.Visibility, len(targetIDs) > 0)
 
-	code := s.generateUniqueCodeLocked()
+	code := customCode
+	if code == "" {
+		code = s.generateUniqueCodeLocked()
+	}
+	deleteToken := generateToken()
 	item := TempItem{
 		ID:              id,
 		Code:            code,
 		Room:            params.Room,
+		Visibility:      visibility,
 		Kind:            "text",
 		Name:            preview,
 		MimeType:        "text/plain; charset=utf-8",
@@ -356,13 +462,17 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 		ExpiresAt:       now.Add(ttl),
 	}
 
-	s.entries[id] = &storedEntry{item: item}
+	s.entries[id] = &storedEntry{
+		item:        item,
+		deleteToken: deleteToken,
+	}
 	s.byCode[code] = id
 	used, max := s.usedStorage, s.maxStorage
 	s.mu.Unlock()
 
 	s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, len(toRemoveFiles) > 0)
 	out := item
+	out.DeleteToken = deleteToken
 	return &out, nil
 }
 
@@ -543,9 +653,13 @@ func (s *Store) releaseDownload(id string, completed bool) {
 }
 
 // Delete removes a temporary item immediately (or defers file unlink until active downloads finish).
-func (s *Store) Delete(id, room string) error {
+// Only the sender (via matching deleteToken or sender peerID) is authorized to delete.
+func (s *Store) Delete(id, room, deleteToken, peerID string) error {
 	var removePath string
 	var removed *removedEvent
+
+	cleanToken := strings.TrimSpace(deleteToken)
+	cleanPeerID := strings.TrimSpace(peerID)
 
 	s.mu.Lock()
 	e, ok := s.entries[id]
@@ -557,6 +671,18 @@ func (s *Store) Delete(id, room string) error {
 		s.mu.Unlock()
 		return ErrNotFound
 	}
+
+	authorized := false
+	if cleanToken != "" && e.deleteToken != "" && subtle.ConstantTimeCompare([]byte(e.deleteToken), []byte(cleanToken)) == 1 {
+		authorized = true
+	} else if cleanPeerID != "" && e.item.SenderID != "" && e.item.SenderID == cleanPeerID {
+		authorized = true
+	}
+	if !authorized {
+		s.mu.Unlock()
+		return ErrForbidden
+	}
+
 	removePath, removed = s.markDeletedLocked(e, "deleted")
 	used, max := s.usedStorage, s.maxStorage
 	s.mu.Unlock()
@@ -857,6 +983,22 @@ func generateID(prefix string) string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
 	return prefix + hex.EncodeToString(b[:])
+}
+
+func generateToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func normalizeVisibility(raw string, hasTargets bool) string {
+	if hasTargets {
+		return VisibilityTargeted
+	}
+	if strings.EqualFold(strings.TrimSpace(raw), VisibilityCode) {
+		return VisibilityCode
+	}
+	return VisibilityPublic
 }
 
 func randomShortCode(length int) string {

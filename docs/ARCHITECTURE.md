@@ -197,6 +197,7 @@ stateDiagram-v2
   "id": "f_9f8e7d6c5b4a321098765432",
   "code": "K7M3P9",
   "room": "lobby",
+  "visibility": "public",
   "kind": "file",
   "name": "demo.zip",
   "mimeType": "application/zip",
@@ -211,14 +212,17 @@ stateDiagram-v2
   "expiresAt": "2026-12-31T02:25:00Z",
   "maxDownloads": 0,
   "downloadCount": 0,
-  "downloadUrl": "/api/files/f_9f8e7d6c5b4a321098765432/download"
+  "downloadUrl": "/api/files/f_9f8e7d6c5b4a321098765432/download",
+  "deleteToken": "仅在创建响应 201 中返回给发件人，不对外广播"
 }
 ```
 - `kind` 枚举：`"file" | "text"`
+- `visibility` 枚举：`"public" | "code" | "targeted"`
+  - `"public"`：房间公共暂存项，当前房间所有在线设备在「房间暂存栏」实时可见；
+  - `"code"`（**凭码私密取件**）：不向房间其他设备广播或展示，列表仅发送者本机可见；其他设备必须输入 4–8 位取件码（`GET /api/codes/{code}`，默认随机 6 位，支持发件人自定义 4–8 位字母/数字口令）或扫描专属下载二维码方可获取；
+  - `"targeted"`（**精准定向与多选群发**）：指定 1 个或多个目标设备（`targetPeerIds` 非空）时，**服务端仅保存 1 份文件/文本**，严格仅对 `senderId` 及 `targetPeerIds` 列表中的目标设备可见与推送 WS 事件，同一房间内未选中的其他设备完全不可见；`targetPeerId` 在单目标场景同步填入首个目标 ID 以保持向后兼容。
 - 当 `kind == "text"` 时，`textContent` 包含纯文本内容，`downloadUrl` 为空字符串。
-- **精准定向与多选群发可见性规则**：
-  - 当 `targetPeerIds` 为空且 `targetPeerId == ""` 时，为房间公共暂存项，当前房间所有在线设备可见；
-  - 当指定 1 个或多个目标设备（`targetPeerIds` 非空）时，**服务端仅保存 1 份文件/文本**，且严格仅对 `senderId` 及 `targetPeerIds` 列表中的目标设备可见与推送 WS 事件，同一房间内未选中的其他设备完全不可见；`targetPeerId` 在单目标场景同步填入首个目标 ID 以保持向后兼容。
+- **销毁权限契约（仅发送者可销毁）**：服务端为每条暂存记录生成私有 256-bit `deleteToken`，仅在创建接口 `201 Created` 响应体中返回给发送端（严禁出现在房间列表、取件查询或 WebSocket 广播中）。`DELETE /api/files/{id}` 必须校验有效 `deleteToken`（Header `X-Delete-Token` 或 Query `token`）或匹配的 `peerId == senderId`，非发送者一律返回 `403 Forbidden`。
 
 ### 6.4 `PipeOffer`（直通会话）
 ```json
@@ -259,12 +263,12 @@ stateDiagram-v2
 | `GET` | `/api/health` | 健康检查，返回 `{"status":"ok"}` |
 | `GET` | `/api/info` | 获取服务配置、配额使用量与本机局域网访问 URL 列表 |
 | `GET` | `/api/rooms/{room}/items?peerId={peerId}` | 获取当前房间对 `peerId` 可见的全部有效暂存文件与文本，返回 `{"items": TempItem[]}`（按时间倒序） |
-| `POST` | `/api/files` | 流式上传暂存文件。支持 `multipart/form-data`（字段 `file`）与原始二进制流（`fileName` 放 Query 或 `X-File-Name` 头），元数据通过 Query 参数 `room`, `senderId`, `senderName`, `targetPeerId`, `targetPeerIds`（逗号分隔多目标 ID）, `ttlSeconds`, `maxDownloads` 传递以保证零缓冲流式读盘，返回 `201 Created` + `TempItem` |
+| `POST` | `/api/files` | 流式上传暂存文件。支持 `multipart/form-data`（字段 `file`）与原始二进制流（`fileName` 放 Query 或 `X-File-Name` 头），元数据通过 Query 参数 `room`, `senderId`, `senderName`, `visibility`（`public`\|`code`）, `code`（可选 4–8 位自定义字母数字取件码）, `targetPeerId`, `targetPeerIds`（逗号分隔多目标 ID）, `ttlSeconds`, `maxDownloads` 传递以保证零缓冲流式读盘，返回 `201 Created` + `TempItem`（含仅发件人可见的 `deleteToken`） |
 | `GET` / `HEAD` | `/api/files/{id}/download` | 浏览器原生下载暂存文件（支持 `Range` 断点续传、安全响应头；`GET` 完整下载触发计数与阅后即焚） |
-| `DELETE` | `/api/files/{id}?room={room}` | 主动销毁指定暂存文件或文本，返回 `{"deleted":true,"id":"..."}` 并广播 `item_removed` |
-| `POST` | `/api/texts` | 发送纯文本至房间公共暂存栏或精准定向群发给指定设备，JSON body `{room, senderId, senderName, targetPeerId, targetPeerIds, content, ttlSeconds}`，返回 `201 Created` + `TempItem` |
-| `GET` | `/api/codes/{code}` | 根据 6 位取件短码查询有效 `TempItem` 元数据 |
-| `GET` / `HEAD` | `/api/codes/{code}/download` | 根据 6 位取件短码直接触发文件下载（用于手机扫码直下） |
+| `DELETE` | `/api/files/{id}?room={room}&peerId={peerId}` | 主动销毁指定暂存文件或文本（**仅发送者可操作**，通过 `X-Delete-Token` 头 / `token` 参数或匹配的 `peerId` 鉴权，越权返回 `403`），返回 `{"deleted":true,"id":"..."}` 并通知有权限的客户端 `item_removed` |
+| `POST` | `/api/texts` | 发送纯文本至房间公共暂存、凭码私密取件或精准定向群发，JSON body `{room, senderId, senderName, visibility, code, targetPeerId, targetPeerIds, content, ttlSeconds}`，返回 `201 Created` + `TempItem`（含 `deleteToken`） |
+| `GET` | `/api/codes/{code}` | 根据 4–8 位取件码查询有效 `TempItem` 元数据（支持领取私密/跨房间暂存内容） |
+| `GET` / `HEAD` | `/api/codes/{code}/download` | 根据取件码直接触发文件下载（用于手机扫码直下） |
 | `POST` | `/api/pipes` | 发起零落盘内存管道直通邀请，JSON body `{room, senderId, senderName, targetPeerId, fileName, fileSize, mimeType}`，返回 `201 Created` + `{"pipe": PipeOffer, "uploadToken": "..."}` |
 | `POST` | `/api/pipes/{id}/reject` | 接收端拒绝直通邀请，JSON body `{peerId}`，返回 `{"status":"rejected"}` |
 | `POST` | `/api/pipes/{id}/cancel` | 发送端或接收端取消直通会话，JSON body `{peerId}`，返回 `{"status":"cancelled"}` |
@@ -339,7 +343,7 @@ stateDiagram-v2
    - 表单字段统一顶部 `.hig-label` + 固定 `20px` 高度 `.hig-field-msg` 占位槽（Hint/Error 原地切换，`onBlur` 首报 + `onChange` 实时消错），报错零跳动。
    - Toast 严格执行全局单例原地顶替（`.hig-toast-region` + `.hig-toast` + `data-updating`，最多 1 条、3000ms 自动消隐），且绝不对主题切换、Tab 切换等即时 UI 变更弹多余 Toast。
    - 所有纯图标按钮接入即时深色胶囊 `HigTooltip`（`[data-tooltip]` + `aria-label`，视口定位防裁剪）。
-   - 房间暂存栏支持内容筛选并严格区分“初始无数据空状态”与“筛选无结果空状态（含一键清空筛选条件）”。
+   - **房间暂存双可见模式（方案 A）与发送者专属销毁**：右侧投放区支持切换「房间公开共享」与「凭码私密取件」（可选填 4–8 位自定义口令，留空自动生成 6 位防混淆短码）；私密投放成功后自动弹出取件码凭证弹窗（支持一键复制取件码与查看直下二维码），且其他设备列表完全不可见；房间暂存栏仅对发送者本人渲染「销毁条目」按钮（前端持久化 `deleteToken` 并配合后端强鉴权），支持内容筛选并严格区分“初始无数据空状态”与“筛选无结果空状态（含一键清空筛选条件）”。
    - **在线设备雷达多选精准群发、双模式多文件与移动端响应式适配（方案 A）**：
      - 文件选择器在**零落盘直通与临时暂存双模式下均默认开启多选（`multiple`）**：暂存模式下多文件并发流式上传（1 份存储仅所选设备可见）；直通模式下支持多文件批量直通（接收端将同一发送方的多个文件合并为 1 个带复选框的批量接收弹窗，移动端默认一键打包 ZIP 保存、桌面端默认一键逐个保存原文件，双方均同时提供另一种模式切换），且当发送 `> 200 MiB` 文件至 `mobile`/`tablet` 设备时自动分流至定向阅后即焚暂存；发送完成提示明确展示实传字节数与“服务器不存盘”说明（如 `对方已完整接收（共 12.4 KB · 服务器不存盘）`），避免技术术语歧义。
      - 支持在雷达区按住鼠标左键直接拉框圈选多台设备（支持 `Shift`/`Ctrl`/`Cmd` 累加）；设备卡片左上角提供扩大热区（`36×36px`，触屏 `44×44px`）的 `.hig-checkbox` 复选框；顶栏提供「多选设备 / 退出多选」与「全选设备 / 取消全选」（开启多选态、已选 ≥ 1 台或按住 `Ctrl`/`Cmd` 点卡片时点击卡片任意位置均为切换勾选，非多选态保留 1 对 1 秒发与外部拖拽发送）。

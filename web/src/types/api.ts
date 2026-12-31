@@ -1,5 +1,6 @@
 export type DeviceType = 'desktop' | 'mobile' | 'tablet';
 export type TransferMode = 'pipe' | 'temp';
+export type TempVisibility = 'public' | 'code' | 'targeted';
 
 export interface ServerConfigInfo {
   version: string;
@@ -27,6 +28,7 @@ export interface TempItem {
   id: string;
   code: string;
   room: string;
+  visibility?: TempVisibility;
   kind: 'file' | 'text';
   name: string;
   mimeType: string;
@@ -42,6 +44,7 @@ export interface TempItem {
   maxDownloads: number;
   downloadCount: number;
   downloadUrl: string;
+  deleteToken?: string;
 }
 
 export interface PipeOffer {

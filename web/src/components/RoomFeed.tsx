@@ -25,6 +25,7 @@ import { extractFirstHttpUrl, formatBytes, formatCountdown } from '../lib/format
 interface RoomFeedProps {
   items: TempItem[];
   selfId: string;
+  canDeleteItem: (item: TempItem) => boolean;
   onRequestDelete: (item: TempItem) => void;
   onShowItemQr: (item: TempItem) => void;
   onNotify: (msg: string, variant?: ToastVariant) => void;
@@ -55,6 +56,7 @@ function renderFileIcon(item: TempItem) {
 export const RoomFeed: React.FC<RoomFeedProps> = ({
   items,
   selfId,
+  canDeleteItem,
   onRequestDelete,
   onShowItemQr,
   onNotify,
@@ -179,7 +181,7 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
           <Inbox className="w-9 h-9 text-text-tertiary mb-2" />
           <div className="hig-card-title text-text-secondary">当前房间暂无暂存内容</div>
           <p className="hig-caption mt-1">
-            拖拽文件或发送文本后，所有同房间设备会实时同步显示
+            公开投放的内容会实时同步至此；凭码私密投放仅本机可见，他人需凭取件码或扫码领取
           </p>
         </div>
       ) : filteredItems.length === 0 ? (
@@ -210,8 +212,10 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                   : [];
             const targetNames = item.targetPeerNames || [];
             const isTargeted = targetIds.length > 0;
+            const isCodePrivate = item.visibility === 'code';
             const isTargetedToMe = Boolean(selfId && targetIds.includes(selfId));
             const isTargetedByMe = Boolean(isTargeted && item.senderId === selfId);
+            const allowDelete = canDeleteItem(item);
             const isBurn = item.kind === 'file' && item.maxDownloads > 0;
             const urlInText = item.kind === 'text' ? extractFirstHttpUrl(item.textContent) : null;
             const isExpanded = Boolean(expandedTextIds[item.id]);
@@ -238,6 +242,15 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                       <h3 className="hig-card-title truncate max-w-full">
                         {item.kind === 'file' ? item.name : '文本片段'}
                       </h3>
+                      {isCodePrivate && (
+                        <span
+                          className="hig-badge whitespace-nowrap"
+                          data-variant="accent"
+                          data-tooltip="仅发件人列表可见，他人须凭取件码或扫码领取"
+                        >
+                          凭码私密
+                        </span>
+                      )}
                       {isTargetedToMe && (
                         <span
                           className="hig-badge hig-tabular-nums"
@@ -373,16 +386,18 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                     </>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => onRequestDelete(item)}
-                    className="hig-btn text-destructive-text"
-                    data-variant="ghost"
-                    data-size="sm"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    销毁条目
-                  </button>
+                  {allowDelete && (
+                    <button
+                      type="button"
+                      onClick={() => onRequestDelete(item)}
+                      className="hig-btn text-destructive-text"
+                      data-variant="ghost"
+                      data-size="sm"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      销毁条目
+                    </button>
+                  )}
                 </div>
               </article>
             );

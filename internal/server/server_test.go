@@ -595,3 +595,117 @@ func TestWSPeerIDReuseOnReconnect(t *testing.T) {
 	}
 }
 
+func TestPrivatePickupCodeAndDeleteOwnership(t *testing.T) {
+	cfg := newTestConfig(t)
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	httpClient := ts.Client()
+
+	wsOwner, ownerID := dialWS(t, ts.URL, false, "room=lobby&name=Owner")
+	defer func() { _ = wsOwner.Close() }()
+	wsOther, otherID := dialWS(t, ts.URL, false, "room=lobby&name=Stranger")
+	defer func() { _ = wsOther.Close() }()
+	waitForEvent(t, wsOwner, "peer_joined")
+
+	// 1. Upload private code-only file with custom code "VIP99"
+	payload := []byte("top-secret-locker-file")
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	p, _ := mw.CreateFormFile("file", "秘钥.txt")
+	_, _ = p.Write(payload)
+	_ = mw.Close()
+
+	upReq, _ := http.NewRequest(
+		http.MethodPost,
+		ts.URL+"/api/files?room=lobby&senderId="+ownerID+"&visibility=code&code=vip99",
+		&buf,
+	)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upResp, err := httpClient.Do(upReq)
+	if err != nil || upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("private upload failed: err=%v status=%v", err, upResp)
+	}
+	var created struct {
+		ID          string `json:"id"`
+		Code        string `json:"code"`
+		Visibility  string `json:"visibility"`
+		DeleteToken string `json:"deleteToken"`
+	}
+	_ = json.NewDecoder(upResp.Body).Decode(&created)
+	_ = upResp.Body.Close()
+
+	if created.Visibility != "code" || created.Code != "VIP99" || created.DeleteToken == "" {
+		t.Fatalf("unexpected private response: %+v", created)
+	}
+
+	// Owner receives item_added (WITHOUT deleteToken leaked), stranger receives NOTHING
+	ownerEv := waitForEvent(t, wsOwner, "item_added")
+	if strings.Contains(string(ownerEv), created.DeleteToken) {
+		t.Fatalf("WS item_added must never leak deleteToken")
+	}
+	_ = wsOther.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	for {
+		_, data, err := wsOther.ReadMessage()
+		if err != nil {
+			break
+		}
+		var f wsFrame
+		if json.Unmarshal(data, &f) == nil && f.Type == "item_added" {
+			t.Fatalf("stranger must not receive item_added for private code item")
+		}
+	}
+
+	// Stranger listing shows 0 items; owner listing shows 1 item
+	strangerListResp, _ := httpClient.Get(ts.URL + "/api/rooms/lobby/items?peerId=" + otherID)
+	var listOut struct {
+		Items []any `json:"items"`
+	}
+	_ = json.NewDecoder(strangerListResp.Body).Decode(&listOut)
+	_ = strangerListResp.Body.Close()
+	if len(listOut.Items) != 0 {
+		t.Fatalf("stranger room listing must be empty, got %d", len(listOut.Items))
+	}
+
+	// Stranger CAN pick up via code VIP99 and download the file
+	dlResp, err := httpClient.Get(ts.URL + "/api/codes/VIP99/download")
+	if err != nil || dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("download by code failed: err=%v resp=%v", err, dlResp)
+	}
+	gotBytes, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("downloaded payload mismatch")
+	}
+
+	// Duplicate custom code returns 409 Conflict
+	dupText := strings.NewReader(`{"room":"lobby","senderId":"` + otherID + `","visibility":"code","code":"VIP99","content":"hi"}`)
+	dupResp, err := httpClient.Post(ts.URL+"/api/texts", "application/json", dupText)
+	if err != nil || dupResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate code, got err=%v resp=%v", err, dupResp)
+	}
+	_ = dupResp.Body.Close()
+
+	// Stranger cannot delete owner's file (403 Forbidden)
+	badDelReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/files/"+created.ID+"?room=lobby&peerId="+otherID, nil)
+	badDelResp, err := httpClient.Do(badDelReq)
+	if err != nil || badDelResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for stranger delete, got err=%v status=%v", err, badDelResp)
+	}
+	_ = badDelResp.Body.Close()
+
+	// Owner CAN delete using X-Delete-Token (200 OK)
+	okDelReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/files/"+created.ID+"?room=lobby", nil)
+	okDelReq.Header.Set("X-Delete-Token", created.DeleteToken)
+	okDelResp, err := httpClient.Do(okDelReq)
+	if err != nil || okDelResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for owner token delete, got err=%v status=%v", err, okDelResp)
+	}
+	_ = okDelResp.Body.Close()
+}
+

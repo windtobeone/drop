@@ -42,6 +42,8 @@ export interface UploadFileOptions {
   room: string;
   senderId: string;
   senderName: string;
+  visibility?: 'public' | 'code';
+  customCode?: string;
   targetPeerId?: string;
   targetPeerIds?: string[];
   ttlSeconds?: number;
@@ -59,6 +61,8 @@ export function uploadTempFile(opts: UploadFileOptions): UploadTaskHandle {
   params.set('room', opts.room);
   if (opts.senderId) params.set('senderId', opts.senderId);
   if (opts.senderName) params.set('senderName', opts.senderName);
+  if (opts.visibility) params.set('visibility', opts.visibility);
+  if (opts.customCode) params.set('code', opts.customCode);
   if (opts.targetPeerIds && opts.targetPeerIds.length > 0) {
     params.set('targetPeerIds', opts.targetPeerIds.join(','));
   } else if (opts.targetPeerId) {
@@ -107,9 +111,20 @@ export function uploadTempFile(opts: UploadFileOptions): UploadTaskHandle {
   };
 }
 
-export async function deleteTempItem(id: string, room: string): Promise<void> {
-  const res = await fetch(`/api/files/${encodeURIComponent(id)}?room=${encodeURIComponent(room)}`, {
+export async function deleteTempItem(
+  id: string,
+  room: string,
+  deleteToken?: string,
+  peerId?: string
+): Promise<void> {
+  const params = new URLSearchParams();
+  params.set('room', room);
+  if (peerId) params.set('peerId', peerId);
+  const headers: Record<string, string> = {};
+  if (deleteToken) headers['X-Delete-Token'] = deleteToken;
+  const res = await fetch(`/api/files/${encodeURIComponent(id)}?${params.toString()}`, {
     method: 'DELETE',
+    headers,
   });
   if (!res.ok) {
     throw await parseError(res);
@@ -120,6 +135,8 @@ export async function createTextSnippet(input: {
   room: string;
   senderId: string;
   senderName: string;
+  visibility?: 'public' | 'code';
+  code?: string;
   targetPeerId?: string;
   targetPeerIds?: string[];
   content: string;

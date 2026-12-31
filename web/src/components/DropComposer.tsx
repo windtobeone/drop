@@ -3,7 +3,9 @@ import {
   Clock,
   FileUp,
   Flame,
+  Globe,
   KeyRound,
+  Lock,
   Search,
   Send,
   Type,
@@ -15,10 +17,12 @@ interface DropComposerProps {
   maxFileSize: number;
   ttlSeconds: number;
   maxDownloads: number;
+  visibility: 'public' | 'code';
   onChangeTtl: (ttl: number) => void;
   onChangeMaxDownloads: (n: number) => void;
-  onUploadRoomFiles: (files: File[]) => void;
-  onSendRoomText: (content: string) => Promise<void>;
+  onChangeVisibility: (v: 'public' | 'code') => void;
+  onUploadRoomFiles: (files: File[], customCode?: string) => void;
+  onSendRoomText: (content: string, customCode?: string) => Promise<void>;
   onLookupCode: (code: string) => Promise<void>;
 }
 
@@ -36,13 +40,16 @@ const BURN_OPTIONS = [
 ];
 
 const TEXT_HINT = '纯文本仅存内存不落盘，支持 Ctrl+Enter 快速发送，到期自动清理';
+const CUSTOM_CODE_HINT = '留空将自动生成 6 位随机码；自定义支持 4–8 位字母或数字';
 
 export const DropComposer: React.FC<DropComposerProps> = ({
   maxFileSize,
   ttlSeconds,
   maxDownloads,
+  visibility,
   onChangeTtl,
   onChangeMaxDownloads,
+  onChangeVisibility,
   onUploadRoomFiles,
   onSendRoomText,
   onLookupCode,
@@ -52,15 +59,41 @@ export const DropComposer: React.FC<DropComposerProps> = ({
   const [textDraft, setTextDraft] = useState('');
   const [textError, setTextError] = useState('');
   const [sendingText, setSendingText] = useState(false);
+  const [customCode, setCustomCode] = useState('');
+  const [customCodeError, setCustomCodeError] = useState('');
   const [codeInput, setCodeInput] = useState('');
   const [searchingCode, setSearchingCode] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  const customCodeRef = useRef<HTMLInputElement | null>(null);
+
+  const validateCustomCode = (raw: string): string => {
+    const trimmed = raw.trim().toUpperCase();
+    if (!trimmed) return '';
+    if (!/^[A-Z0-9]{4,8}$/.test(trimmed)) {
+      return '自定义取件码需为 4–8 位英文字母或数字';
+    }
+    return '';
+  };
 
   const handleFiles = (files: File[]) => {
-    if (files.length > 0) {
-      onUploadRoomFiles(files);
+    if (files.length === 0) return;
+    if (visibility === 'code') {
+      const codeErr = validateCustomCode(customCode);
+      if (codeErr) {
+        setCustomCodeError(codeErr);
+        customCodeRef.current?.focus();
+        return;
+      }
+      const codeToUse = files.length === 1 ? customCode.trim().toUpperCase() || undefined : undefined;
+      onUploadRoomFiles(files, codeToUse);
+      if (codeToUse) {
+        setCustomCode('');
+        setCustomCodeError('');
+      }
+      return;
     }
+    onUploadRoomFiles(files);
   };
 
   const validateText = (val: string): string => {
@@ -76,12 +109,28 @@ export const DropComposer: React.FC<DropComposerProps> = ({
       textAreaRef.current?.focus();
       return;
     }
+    if (visibility === 'code') {
+      const codeErr = validateCustomCode(customCode);
+      if (codeErr) {
+        setCustomCodeError(codeErr);
+        customCodeRef.current?.focus();
+        return;
+      }
+    }
     if (sendingText) return;
     setSendingText(true);
     try {
-      await onSendRoomText(textDraft);
+      const codeToUse =
+        visibility === 'code' ? customCode.trim().toUpperCase() || undefined : undefined;
+      await onSendRoomText(textDraft, codeToUse);
       setTextDraft('');
       setTextError('');
+      if (codeToUse) {
+        setCustomCode('');
+        setCustomCodeError('');
+      }
+    } catch {
+      // Error notification already shown by parent; preserve draft for retry
     } finally {
       setSendingText(false);
     }
@@ -100,10 +149,12 @@ export const DropComposer: React.FC<DropComposerProps> = ({
     }
   };
 
+  const isPrivateCode = visibility === 'code';
+
   return (
     <section className="hig-card">
       {/* Top Bar: HIG Segmented Tabs + Compact Pickup Code Lookup */}
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="hig-tabs-segmented" role="tablist" aria-label="投放内容类型">
           <button
             type="button"
@@ -134,10 +185,10 @@ export const DropComposer: React.FC<DropComposerProps> = ({
               type="text"
               value={codeInput}
               onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-              placeholder="输入 6 位取件码"
-              aria-label="输入 6 位取件码"
+              placeholder="输入取件码"
+              aria-label="输入取件码"
               maxLength={8}
-              className="hig-input hig-mono pl-8 w-40 tracking-wider"
+              className="hig-input hig-mono pl-8 w-36 tracking-wider"
               data-size="sm"
             />
           </div>
@@ -154,6 +205,74 @@ export const DropComposer: React.FC<DropComposerProps> = ({
           </button>
         </form>
       </div>
+
+      {/* Visibility Mode Switcher: Room Public vs Private Pickup Locker */}
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="hig-tabs-segmented" role="tablist" aria-label="暂存可见范围">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isPrivateCode}
+            onClick={() => {
+              onChangeVisibility('public');
+              setCustomCodeError('');
+            }}
+            className="inline-flex items-center gap-1.5"
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span>房间公开共享</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isPrivateCode}
+            onClick={() => onChangeVisibility('code')}
+            className="inline-flex items-center gap-1.5"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            <span>凭码私密取件</span>
+          </button>
+        </div>
+
+        <span className="hig-caption">
+          {isPrivateCode
+            ? '大厅他人不可见，必须凭取件码或扫码领取'
+            : '当前房间内所有设备均可见，仅发件人可销毁'}
+        </span>
+      </div>
+
+      {/* Optional Custom Pickup Code Field (Zero-CLS) in Private Code Mode */}
+      {isPrivateCode && (
+        <div className="hig-field mb-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="customPickupCodeInput" className="hig-label mb-0 whitespace-nowrap">
+              自定义取件码（选填）
+            </label>
+            <input
+              ref={customCodeRef}
+              id="customPickupCodeInput"
+              type="text"
+              value={customCode}
+              onChange={(e) => {
+                const next = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                setCustomCode(next);
+                if (customCodeError) setCustomCodeError(validateCustomCode(next));
+              }}
+              onBlur={() => {
+                if (customCode.trim()) setCustomCodeError(validateCustomCode(customCode));
+              }}
+              aria-invalid={customCodeError ? 'true' : undefined}
+              placeholder="留空随机生成 6 位码"
+              maxLength={8}
+              className="hig-input hig-mono w-48 tracking-wider"
+              data-size="sm"
+            />
+          </div>
+          <div className="hig-field-msg" data-error={customCodeError ? 'true' : undefined}>
+            {customCodeError || CUSTOM_CODE_HINT}
+          </div>
+        </div>
+      )}
 
       {/* Main Composer Area */}
       {tab === 'file' ? (
@@ -186,11 +305,17 @@ export const DropComposer: React.FC<DropComposerProps> = ({
           className="drop-zone px-4 py-6 text-center cursor-pointer"
         >
           <div className="w-11 h-11 rounded-md bg-accent-subtle text-accent-text flex items-center justify-center mx-auto mb-2.5">
-            <UploadCloud className="w-6 h-6" />
+            {isPrivateCode ? <Lock className="w-5 h-5" /> : <UploadCloud className="w-6 h-6" />}
           </div>
-          <div className="hig-card-title">拖拽文件到此处，或点击选择文件投放至当前房间</div>
+          <div className="hig-card-title">
+            {isPrivateCode
+              ? '拖拽文件到此处，或点击放入私密取件柜'
+              : '拖拽文件到此处，或点击公开投放至当前房间'}
+          </div>
           <div className="hig-caption hig-tabular-nums mt-1">
-            支持多文件并发上传、Ctrl+V 粘贴截图或文本
+            {isPrivateCode
+              ? '大厅其他设备不可见，投放完成后自动生成专属取件码与二维码'
+              : '支持多文件并发上传、Ctrl+V 粘贴截图或文本'}
             {maxFileSize > 0 ? ` · 单文件上限 ${formatBytes(maxFileSize)}` : ''}
           </div>
           <input
@@ -231,7 +356,11 @@ export const DropComposer: React.FC<DropComposerProps> = ({
                 }
               }}
               aria-invalid={textError ? 'true' : undefined}
-              placeholder="粘贴要互传的文字、网址、命令或代码片段…"
+              placeholder={
+                isPrivateCode
+                  ? '输入要私密寄存的文字或口令，发送后生成专属取件码…'
+                  : '粘贴要互传的文字、网址、命令或代码片段…'
+              }
               className="hig-textarea"
             />
             <div className="hig-field-msg" data-error={textError ? 'true' : undefined}>
@@ -248,7 +377,7 @@ export const DropComposer: React.FC<DropComposerProps> = ({
               data-size="md"
             >
               <Send className="w-4 h-4" />
-              发送文本
+              {isPrivateCode ? '生成私密取件码' : '发送文本'}
             </button>
             <button
               type="button"

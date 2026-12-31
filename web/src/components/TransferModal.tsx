@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   Loader2,
+  QrCode,
   Send,
   X,
   XCircle,
@@ -58,6 +59,7 @@ interface TransferModalProps {
   uploadTasks: TempUploadTask[];
   textTargetPeers: PeerInfo[];
   pickupItem: TempItem | null;
+  createdPrivateItem: TempItem | null;
   deleteTarget: TempItem | null;
   deletingItem: boolean;
   isMobileDevice: boolean;
@@ -79,7 +81,10 @@ interface TransferModalProps {
   onCloseTextModal: () => void;
   onSubmitPeersText: (peers: PeerInfo[], content: string) => Promise<void>;
   onClosePickup: () => void;
+  onCloseCreatedPrivate: () => void;
+  onShowPrivateItemQr: (item: TempItem) => void;
   onCopyText: (content: string) => void;
+  onCopyCode: (code: string) => void;
   onCancelDelete: () => void;
   onConfirmDelete: (item: TempItem) => Promise<void>;
 }
@@ -92,6 +97,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   uploadTasks,
   textTargetPeers,
   pickupItem,
+  createdPrivateItem,
   deleteTarget,
   deletingItem,
   isMobileDevice,
@@ -109,7 +115,10 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   onCloseTextModal,
   onSubmitPeersText,
   onClosePickup,
+  onCloseCreatedPrivate,
+  onShowPrivateItemQr,
   onCopyText,
+  onCopyCode,
   onCancelDelete,
   onConfirmDelete,
 }) => {
@@ -215,6 +224,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
       setPeerText('');
       setPeerTextError('');
       onCloseTextModal();
+    } catch {
+      // Error notification already shown by parent; preserve draft for retry
     } finally {
       setSendingPeerText(false);
     }
@@ -880,6 +891,82 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               {pickupItem.textContent}
             </pre>
           ))}
+      </HigDialog>
+
+      {/* 5. Private Pickup Code Receipt Modal */}
+      <HigDialog
+        open={Boolean(createdPrivateItem)}
+        title="私密取件码已生成"
+        subtitle="大厅其他设备不可见，对方输入取件码或扫码即可领取"
+        size="sm"
+        closeOnBackdrop={true}
+        onClose={onCloseCreatedPrivate}
+        footer={
+          createdPrivateItem ? (
+            <>
+              <button
+                type="button"
+                onClick={() => onCopyCode(createdPrivateItem.code)}
+                className="hig-btn"
+                data-variant="primary"
+                data-size="md"
+              >
+                <Copy className="w-4 h-4" />
+                复制取件码
+              </button>
+              {createdPrivateItem.kind === 'file' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = createdPrivateItem;
+                    onCloseCreatedPrivate();
+                    onShowPrivateItemQr(target);
+                  }}
+                  className="hig-btn"
+                  data-variant="secondary"
+                  data-size="md"
+                >
+                  <QrCode className="w-4 h-4" />
+                  扫码下载
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onCloseCreatedPrivate}
+                className="hig-btn"
+                data-variant="ghost"
+                data-size="md"
+              >
+                关闭窗口
+              </button>
+            </>
+          ) : undefined
+        }
+      >
+        {createdPrivateItem && (
+          <div className="space-y-3">
+            <div className="hig-card-subtle py-4 px-3 text-center">
+              <div className="hig-caption">专属取件码</div>
+              <div className="hig-mono text-2xl font-bold tracking-[0.25em] text-accent-text mt-1 select-all">
+                {createdPrivateItem.code}
+              </div>
+            </div>
+            <div className="hig-card-subtle space-y-1">
+              <div className="hig-card-title break-all">
+                {createdPrivateItem.kind === 'file' ? createdPrivateItem.name : '私密文本片段'}
+              </div>
+              <div className="hig-caption hig-tabular-nums">
+                {createdPrivateItem.kind === 'file'
+                  ? `文件大小：${formatBytes(createdPrivateItem.size)}${
+                      createdPrivateItem.maxDownloads > 0
+                        ? ` · 限下载 ${createdPrivateItem.maxDownloads} 次后销毁`
+                        : ''
+                    }`
+                  : '纯内存暂存，到期自动清理'}
+              </div>
+            </div>
+          </div>
+        )}
       </HigDialog>
 
       {/* Floating Progress Dock (Multi-stream Outgoing Pipes + Temp Uploads) */}

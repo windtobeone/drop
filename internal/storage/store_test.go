@@ -249,3 +249,72 @@ func TestStoreMultiTargetVisibility(t *testing.T) {
 	}
 }
 
+func TestStoreCodePrivateVisibilityCustomCodeAndOwnerDelete(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 1024, 4096, 30*time.Minute, 24*time.Hour, true, Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid custom code rejected
+	if _, err := store.SaveText(SaveTextParams{
+		Room: "lobby", Content: "bad code", SenderID: "p_owner", Visibility: VisibilityCode, CustomCode: "12",
+	}); !errors.Is(err, ErrInvalidCode) {
+		t.Fatalf("expected ErrInvalidCode for short code, got %v", err)
+	}
+
+	// Private code-only file with custom code
+	priv, err := store.SaveFile(context.Background(), SaveFileParams{
+		Room:       "lobby",
+		FileName:   "locker.pdf",
+		SenderID:   "p_owner",
+		SenderName: "Owner",
+		Visibility: VisibilityCode,
+		CustomCode: "ab88",
+	}, bytes.NewReader([]byte("locker-payload")))
+	if err != nil {
+		t.Fatalf("SaveFile private failed: %v", err)
+	}
+	if priv.Visibility != VisibilityCode || priv.Code != "AB88" || priv.DeleteToken == "" {
+		t.Fatalf("unexpected private item: %+v", priv)
+	}
+
+	// Duplicate active custom code must return ErrCodeInUse
+	if _, err := store.SaveText(SaveTextParams{
+		Room: "lobby", Content: "dup", SenderID: "p_other", Visibility: VisibilityCode, CustomCode: "AB88",
+	}); !errors.Is(err, ErrCodeInUse) {
+		t.Fatalf("expected ErrCodeInUse, got %v", err)
+	}
+
+	// Visibility: only owner sees it in room listing; others see 0 items, and DeleteToken must NOT leak!
+	ownerList := store.ListVisible("lobby", "p_owner")
+	if len(ownerList) != 1 || ownerList[0].DeleteToken != "" {
+		t.Fatalf("expected owner to see item without deleteToken leak, got %+v", ownerList)
+	}
+	if otherList := store.ListVisible("lobby", "p_stranger"); len(otherList) != 0 {
+		t.Fatalf("stranger must see 0 items for code-private locker, got %d", len(otherList))
+	}
+
+	// Anyone with the code can look it up (without DeleteToken leak)
+	found, err := store.GetByCode("ab88")
+	if err != nil || found.ID != priv.ID || found.DeleteToken != "" {
+		t.Fatalf("GetByCode failed or leaked token: found=%+v err=%v", found, err)
+	}
+
+	// Non-owner deletion must fail with ErrForbidden
+	if err := store.Delete(priv.ID, "lobby", "", "p_stranger"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for stranger peerId, got %v", err)
+	}
+	if err := store.Delete(priv.ID, "lobby", "wrong-token", ""); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for wrong token, got %v", err)
+	}
+
+	// Owner deletion via DeleteToken succeeds and frees custom code AB88
+	if err := store.Delete(priv.ID, "lobby", priv.DeleteToken, ""); err != nil {
+		t.Fatalf("owner delete by token failed: %v", err)
+	}
+	if err := store.CheckCodeAvailable("AB88"); err != nil {
+		t.Fatalf("expected AB88 to be reusable after delete, got %v", err)
+	}
+}
+
