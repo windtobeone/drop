@@ -316,7 +316,7 @@ stateDiagram-v2
 1. **Design Tokens 与三层表面纪律**：
    - 项目在 `web/tokens/` 目录统一内嵌官方 `hig-tokens.css`、`hig-base.css`、`hig-components.css` 与 `hig-tailwind.preset.js`，并在 `web/tailwind.config.js` 中挂载 `higPreset`。
    - **0 硬编码色值**：源码中禁止任何 `#hex` / `rgb()` / `rgba()` 以及 Tailwind 默认任意色阶（`slate-*`、`blue-*` 等），全部使用 `--hig-*` 语义 Token（主色 `#2B7DE9` / Dark `#66AEFF`）。
-   - **三层表面**：画布 `bg-bg-canvas`（`#F5F5F7` / Dark `#0B0C0E`）、主卡片 `.hig-card`（`bg-bg-surface`，`12px` 圆角）、内嵌子块 `.hig-card-subtle`（`bg-bg-subtle`，`8px` 圆角，禁止白卡套白卡）；毛玻璃 `.hig-glass` 仅用于 Sticky Header（`.hig-header`）、悬浮进度条与 Toast。
+   - **三层表面**：画布 `bg-bg-canvas`（`#F5F5F7` / Dark `#0B0C0E`）、主卡片 `.hig-card`（`bg-bg-surface`，`12px` 圆角）、内嵌子块 `.hig-card-subtle`（`bg-bg-subtle`，`8px` 圆角，禁止白卡套白卡）；毛玻璃 `.hig-glass` 仅用于顶栏、悬浮进度条与 Toast。顶栏采用视口级固定定位（`.drop-fixed-header`：`position: fixed; top: 0; left: 0; right: 0; transform: translateZ(0)`）配合壳层顶部 `padding-top: var(--hig-header-height)`，规避 Chromium 下 `sticky + backdrop-filter` 滚动滞后抖动；雷达波纹动画容器启用 `contain: layout paint` 隔离高频重绘边界。
    - **主题切换**：同步维护 `:root[data-theme="light"|"dark"]` 与 `.dark` 类，自动激活 `color-scheme` 与 `--hig-select-chevron` 矢量箭头适配。
 2. **现代舒适型控件、排版与数字对齐**：
    - 按钮、输入框、下拉框统一使用 `.hig-btn` / `.hig-input` / `.hig-select` / `.hig-textarea`，严格锁定 `sm: 30px` / `md: 36px` / `lg: 42px` 三档等高；分段切换统一使用 `.hig-tabs-segmented`；非交互状态标签统一使用 `.hig-badge`。

@@ -9,6 +9,25 @@ body,
   min-height: 100%;
 }
 
+/* Viewport-pinned header avoids Chromium sticky + backdrop-filter scroll lag jitter */
+.drop-fixed-header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  width: 100%;
+  transform: translateZ(0);
+}
+
+.drop-page-shell {
+  padding-top: var(--hig-header-height);
+}
+
+/* Isolate infinite radar pulse animation repaints from the fixed glass header */
+.drop-radar-stage {
+  contain: layout paint;
+}
+
 .drop-radar-ring {
   border: 1px solid var(--hig-accent);
   opacity: 0;

@@ -212,12 +212,12 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
       <section
         ref={radarSectionRef}
         onMouseDown={handleRadarMouseDown}
-        className={`hig-card flex flex-col justify-between relative overflow-hidden min-h-[440px] lg:min-h-[580px] ${
+        className={`hig-card flex flex-col justify-between relative overflow-hidden min-h-[420px] lg:min-h-[520px] ${
           marqueeBox ? 'drop-radar-selecting' : ''
         }`}
       >
-        {/* Subtle HIG radar rings */}
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
+        {/* Subtle HIG radar rings (isolated paint/layout layer) */}
+        <div className="drop-radar-stage pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
           <div className="relative w-[400px] h-[400px] sm:w-[480px] sm:h-[480px]">
             <span className="absolute inset-0 rounded-full drop-radar-ring animate-radar-1" />
             <span className="absolute inset-0 rounded-full drop-radar-ring animate-radar-2" />

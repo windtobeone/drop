@@ -793,7 +793,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex flex-col bg-bg-canvas text-text-primary">
+    <div className="min-h-screen flex flex-col bg-bg-canvas text-text-primary drop-page-shell">
       <HeaderBar
         room={room}
         defaultRoom={info?.defaultRoom || 'lobby'}

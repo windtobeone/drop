@@ -98,7 +98,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   };
 
   return (
-    <header className="hig-header hig-glass">
+    <header className="hig-header hig-glass drop-fixed-header">
       <div className="w-full max-w-[1440px] mx-auto flex items-center justify-between gap-4">
         {/* Brand, Connection Status & Storage Quota */}
         <div className="flex items-center gap-3 min-w-0">
