@@ -2,6 +2,7 @@
 bin/
 data/
 drop-tmp/
+.env
 *.pem
 *.key
 

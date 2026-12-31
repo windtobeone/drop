@@ -322,7 +322,7 @@ stateDiagram-v2
   1. `node:20-alpine` 编译 React 前端（`web/dist`）；
   2. `golang:1.23-alpine` 开启 `CGO_ENABLED=0` 嵌入前端并静态编译 `drop` 单二进制；
   3. `alpine:latest` 运行态镜像（含 `ca-certificates`、`tzdata`，非 root 运行用户，镜像体积约 20~25MB）。
-- 提供 `docker-compose.yml`，默认暴露 `${DROP_PORT:-8080}:8080`，挂载 `./drop-tmp:/data/tmp`（同时注释给出挂载内存盘 `tmpfs` 的零落盘配置范例），镜像内置 `HEALTHCHECK`。
+- 提供 `docker-compose.yml`，默认暴露 `${DROP_PORT:-8080}:8080`、支持通过 `.env` 或环境变量传入 `DROP_PUBLIC_URL`，挂载命名卷 `drop_tmp:/data/tmp`（自动继承非 root 用户权限，同时注释给出宿主机目录与内存盘 `tmpfs` 范例），镜像内置 `HEALTHCHECK`。
 
 ### 10.2 物理机直接部署
 - 提供 `scripts/build.sh` 一键构建脚本：编译前端产物至 `internal/web/dist/` 并编译静态 `bin/drop` 单二进制（本机有 Go 则直编，无 Go 自动调用 Docker `golang:1.23-alpine` 容器编译）。

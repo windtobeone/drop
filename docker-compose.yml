@@ -21,14 +21,19 @@ services:
       DROP_CLEANUP_INTERVAL: "15s"
       DROP_CLEAN_ON_START: "true"
       DROP_PIPE_TIMEOUT: "60s"
-      # 若通过宿主机局域网 IP 或反代域名访问，可显式填写便于手机扫码直连：
-      # DROP_PUBLIC_URL: "http://192.168.1.100:8080"
+      # 若通过宿主机局域网 IP 或反代域名访问，可通过 .env 或环境变量设置便于手机扫码直连：
+      DROP_PUBLIC_URL: "${DROP_PUBLIC_URL:-}"
       # 若需要容器直接提供 HTTPS，挂载证书并启用以下两项：
       # DROP_TLS_CERT: "/certs/cert.pem"
       # DROP_TLS_KEY: "/certs/key.pem"
     volumes:
-      - ./drop-tmp:/data/tmp
+      - drop_tmp:/data/tmp
+      # 若需绑定宿主机目录，请确保目录可由容器用户 (100:101) 写入：
+      # - ./drop-tmp:/data/tmp
       # - ./certs:/certs:ro
     # 如果宿主机内存充裕，希望临时暂存文件也完全不写物理硬盘，可将上面的 volumes 注释掉并取消下方 tmpfs 注释：
     # tmpfs:
     #   - /data/tmp:size=4G,mode=1777
+
+volumes:
+  drop_tmp:
