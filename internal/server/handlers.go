@@ -1,0 +1,656 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"drop/internal/config"
+	"drop/internal/hub"
+	"drop/internal/pipe"
+	"drop/internal/storage"
+
+	"github.com/gorilla/websocket"
+)
+
+var wsUpgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	CheckOrigin: func(r *http.Request) bool {
+		// Drop is a cookie-free, auth-free LAN utility; allow HTTP/HTTPS and reverse-proxy origins.
+		return true
+	},
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
+	used, max := s.store.StorageUsage()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":            config.Version,
+		"defaultRoom":        config.DefaultRoom,
+		"maxFileSize":        s.cfg.MaxFileSize,
+		"maxStorage":         max,
+		"usedStorage":        used,
+		"defaultTtlSeconds":  int(s.cfg.DefaultTTL.Seconds()),
+		"maxTtlSeconds":      int(s.cfg.MaxTTL.Seconds()),
+		"pipeTimeoutSeconds": int(s.cfg.PipeTimeout.Seconds()),
+		"lanUrls":            DetectLANURLs(s.cfg.Addr, s.cfg.HasTLS(), s.cfg.PublicURL),
+		"publicUrl":          s.cfg.PublicURL,
+	})
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+
+	q := r.URL.Query()
+	room := hub.NormalizeRoom(q.Get("room"))
+	name := q.Get("name")
+	deviceType := q.Get("deviceType")
+
+	client, peers := s.hub.Register(conn, room, name, deviceType, r.UserAgent())
+	self := client.Info()
+	items := s.store.ListVisible(room, self.ID)
+	used, max := s.store.StorageUsage()
+
+	s.hub.SendWelcome(client, map[string]any{
+		"self":  self,
+		"peers": peers,
+		"items": items,
+		"storage": map[string]int64{
+			"used": used,
+			"max":  max,
+		},
+	})
+	s.hub.StartClient(client)
+}
+
+func (s *Server) handleListRoomItems(w http.ResponseWriter, r *http.Request) {
+	room := hub.NormalizeRoom(r.PathValue("room"))
+	peerID := strings.TrimSpace(r.URL.Query().Get("peerId"))
+	items := s.store.ListVisible(room, peerID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+	})
+}
+
+func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	room := hub.NormalizeRoom(q.Get("room"))
+	senderID := strings.TrimSpace(q.Get("senderId"))
+	senderName := hub.SanitizeDisplayName(q.Get("senderName"))
+	targetPeerID := strings.TrimSpace(q.Get("targetPeerId"))
+	ttlSeconds := parseIntDefault(q.Get("ttlSeconds"), 0)
+	maxDownloads := parseIntDefault(q.Get("maxDownloads"), 0)
+	queryFileName := q.Get("fileName")
+
+	if senderName == "" && senderID != "" {
+		if p, ok := s.hub.GetPeer(senderID); ok {
+			senderName = p.DisplayName
+		}
+	}
+	if senderName == "" {
+		senderName = "局域网设备"
+	}
+
+	if targetPeerID != "" {
+		target, ok := s.hub.GetPeer(targetPeerID)
+		if !ok || target.Room != room {
+			writeError(w, http.StatusNotFound, "TARGET_OFFLINE", "目标设备当前不在线或不在同一房间")
+			return
+		}
+	}
+
+	// Early Content-Length check for immediate feedback before streaming body.
+	if s.cfg.MaxFileSize > 0 && r.ContentLength > 0 && r.ContentLength > s.cfg.MaxFileSize+10*1024*1024 {
+		writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
+		return
+	}
+
+	var (
+		fileReader io.Reader
+		fileName   string
+		mimeType   string
+	)
+
+	ct := r.Header.Get("Content-Type")
+	mediaType, _, _ := mime.ParseMediaType(ct)
+
+	if mediaType == "multipart/form-data" {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_MULTIPART", "无效的表单上传请求")
+			return
+		}
+		for {
+			part, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_MULTIPART", "读取上传流失败")
+				return
+			}
+			formName := part.FormName()
+			if formName == "file" {
+				fileReader = part
+				fileName = part.FileName()
+				mimeType = part.Header.Get("Content-Type")
+				break
+			}
+
+			// Allow form fields sent before the file part as fallback to query params.
+			valBytes, _ := io.ReadAll(io.LimitReader(part, 4096))
+			_ = part.Close()
+			val := strings.TrimSpace(string(valBytes))
+			switch formName {
+			case "room":
+				if q.Get("room") == "" && val != "" {
+					room = hub.NormalizeRoom(val)
+				}
+			case "senderId":
+				if senderID == "" {
+					senderID = val
+				}
+			case "senderName":
+				if q.Get("senderName") == "" && val != "" {
+					senderName = hub.SanitizeDisplayName(val)
+				}
+			case "targetPeerId":
+				if targetPeerID == "" {
+					targetPeerID = val
+				}
+			case "ttlSeconds":
+				if q.Get("ttlSeconds") == "" {
+					ttlSeconds = parseIntDefault(val, 0)
+				}
+			case "maxDownloads":
+				if q.Get("maxDownloads") == "" {
+					maxDownloads = parseIntDefault(val, 0)
+				}
+			}
+		}
+		if fileReader == nil {
+			writeError(w, http.StatusBadRequest, "MISSING_FILE", "请求中未包含文件字段 (file)")
+			return
+		}
+	} else {
+		// Support raw binary uploads (e.g. curl --data-binary).
+		fileReader = r.Body
+		fileName = queryFileName
+		if fileName == "" {
+			fileName = r.Header.Get("X-File-Name")
+		}
+		mimeType = ct
+	}
+
+	if fileName == "" {
+		fileName = queryFileName
+	}
+	if fileName == "" {
+		fileName = "unnamed-file"
+	}
+
+	var ttl time.Duration
+	if ttlSeconds > 0 {
+		ttl = time.Duration(ttlSeconds) * time.Second
+	}
+
+	item, err := s.store.SaveFile(r.Context(), storage.SaveFileParams{
+		Room:         room,
+		FileName:     fileName,
+		MimeType:     mimeType,
+		SenderID:     senderID,
+		SenderName:   senderName,
+		TargetPeerID: targetPeerID,
+		TTL:          ttl,
+		MaxDownloads: maxDownloads,
+	}, fileReader)
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrFileTooLarge):
+			writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
+		case errors.Is(err, storage.ErrStorageFull):
+			writeError(w, http.StatusInsufficientStorage, "STORAGE_FULL", fmt.Sprintf("临时存储已达上限 (%s)，请稍后重试或清理旧文件", humanBytes(s.cfg.MaxStorage)))
+		case errors.Is(err, r.Context().Err()):
+			writeError(w, http.StatusRequestTimeout, "UPLOAD_CANCELLED", "上传已取消或中断")
+		default:
+			writeError(w, http.StatusInternalServerError, "UPLOAD_FAILED", "保存上传文件失败")
+		}
+		return
+	}
+
+	s.notifyItemAdded(*item)
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	s.serveStoredFile(w, r, id)
+}
+
+func (s *Server) handleDownloadByCode(w http.ResponseWriter, r *http.Request) {
+	code := strings.TrimSpace(r.PathValue("code"))
+	item, err := s.store.GetByCode(code)
+	if err != nil {
+		if errors.Is(err, storage.ErrExpired) {
+			writeError(w, http.StatusGone, "ITEM_EXPIRED", "文件已过期并自动清理")
+			return
+		}
+		writeError(w, http.StatusNotFound, "CODE_NOT_FOUND", "取件码无效或文件已被销毁")
+		return
+	}
+	if item.Kind != "file" {
+		writeError(w, http.StatusBadRequest, "NOT_A_FILE", "该取件码对应的是文本内容而非文件")
+		return
+	}
+	s.serveStoredFile(w, r, item.ID)
+}
+
+func (s *Server) serveStoredFile(w http.ResponseWriter, r *http.Request, id string) {
+	item, filePath, release, err := s.store.AcquireFileForDownload(id)
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrExpired):
+			writeError(w, http.StatusGone, "ITEM_EXPIRED", "文件已过期并自动清理")
+		case errors.Is(err, storage.ErrNotAFile):
+			writeError(w, http.StatusBadRequest, "NOT_A_FILE", "该条目不是文件")
+		default:
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "文件不存在或已被清理")
+		}
+		return
+	}
+
+	completed := false
+	defer func() {
+		release(completed)
+	}()
+
+	f, err := os.Open(filePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "临时文件已不存在")
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", storage.ContentDispositionHeader(item.Name))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+
+	cw := &countingResponseWriter{ResponseWriter: w, status: http.StatusOK}
+	http.ServeContent(cw, r, item.Name, item.CreatedAt, f)
+
+	if r.Method == http.MethodGet && cw.writeErr == nil {
+		switch cw.status {
+		case http.StatusOK:
+			if cw.bytesWritten == item.Size {
+				completed = true
+			}
+		case http.StatusPartialContent:
+			if isFinalRangeComplete(cw.Header().Get("Content-Range"), cw.bytesWritten, item.Size) {
+				completed = true
+			}
+		}
+	}
+}
+
+func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	room := strings.TrimSpace(r.URL.Query().Get("room"))
+	if room != "" {
+		room = hub.NormalizeRoom(room)
+	}
+	if err := s.store.Delete(id, room); err != nil {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "条目不存在或已被清理")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": true,
+		"id":      id,
+	})
+}
+
+func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Room         string `json:"room"`
+		SenderID     string `json:"senderId"`
+		SenderName   string `json:"senderName"`
+		TargetPeerID string `json:"targetPeerId"`
+		Content      string `json:"content"`
+		TTLSeconds   int    `json:"ttlSeconds"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, storage.MaxTextSize+8192)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "请求体格式无效")
+		return
+	}
+
+	room := hub.NormalizeRoom(body.Room)
+	senderName := hub.SanitizeDisplayName(body.SenderName)
+	if senderName == "" && body.SenderID != "" {
+		if p, ok := s.hub.GetPeer(body.SenderID); ok {
+			senderName = p.DisplayName
+		}
+	}
+	if senderName == "" {
+		senderName = "局域网设备"
+	}
+
+	if body.TargetPeerID != "" {
+		target, ok := s.hub.GetPeer(body.TargetPeerID)
+		if !ok || target.Room != room {
+			writeError(w, http.StatusNotFound, "TARGET_OFFLINE", "目标设备当前不在线或不在同一房间")
+			return
+		}
+	}
+
+	var ttl time.Duration
+	if body.TTLSeconds > 0 {
+		ttl = time.Duration(body.TTLSeconds) * time.Second
+	}
+
+	item, err := s.store.SaveText(storage.SaveTextParams{
+		Room:         room,
+		Content:      body.Content,
+		SenderID:     strings.TrimSpace(body.SenderID),
+		SenderName:   senderName,
+		TargetPeerID: strings.TrimSpace(body.TargetPeerID),
+		TTL:          ttl,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrEmptyText):
+			writeError(w, http.StatusBadRequest, "EMPTY_TEXT", "文本内容不能为空")
+		case errors.Is(err, storage.ErrTextTooLarge):
+			writeError(w, http.StatusRequestEntityTooLarge, "TEXT_TOO_LARGE", "文本超过 1MB 上限")
+		default:
+			writeError(w, http.StatusInternalServerError, "TEXT_SAVE_FAILED", "保存文本失败")
+		}
+		return
+	}
+
+	s.notifyItemAdded(*item)
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (s *Server) handleLookupCode(w http.ResponseWriter, r *http.Request) {
+	code := strings.TrimSpace(r.PathValue("code"))
+	item, err := s.store.GetByCode(code)
+	if err != nil {
+		if errors.Is(err, storage.ErrExpired) {
+			writeError(w, http.StatusGone, "ITEM_EXPIRED", "内容已过期并自动清理")
+			return
+		}
+		writeError(w, http.StatusNotFound, "CODE_NOT_FOUND", "取件码无效或已销毁")
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleCreatePipe(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Room         string `json:"room"`
+		SenderID     string `json:"senderId"`
+		SenderName   string `json:"senderName"`
+		TargetPeerID string `json:"targetPeerId"`
+		FileName     string `json:"fileName"`
+		FileSize     int64  `json:"fileSize"`
+		MimeType     string `json:"mimeType"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "请求体格式无效")
+		return
+	}
+
+	room := hub.NormalizeRoom(body.Room)
+	senderID := strings.TrimSpace(body.SenderID)
+	targetPeerID := strings.TrimSpace(body.TargetPeerID)
+	if senderID == "" || targetPeerID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_PEERS", "缺少发送方或接收方标识")
+		return
+	}
+	if senderID == targetPeerID {
+		writeError(w, http.StatusBadRequest, "SELF_PIPE", "不能向当前设备自身发起直通传输")
+		return
+	}
+
+	sender, ok := s.hub.GetPeer(senderID)
+	if !ok || sender.Room != room {
+		writeError(w, http.StatusBadRequest, "SENDER_OFFLINE", "发送方未连接房间 WebSocket")
+		return
+	}
+	target, ok := s.hub.GetPeer(targetPeerID)
+	if !ok || target.Room != room {
+		writeError(w, http.StatusNotFound, "TARGET_OFFLINE", "目标设备当前不在线或不在同一房间")
+		return
+	}
+
+	senderName := hub.SanitizeDisplayName(body.SenderName)
+	if senderName == "" {
+		senderName = sender.DisplayName
+	}
+
+	created, err := s.pipes.CreateOffer(pipe.CreateParams{
+		Room:           room,
+		SenderID:       senderID,
+		SenderName:     senderName,
+		TargetPeerID:   targetPeerID,
+		TargetPeerName: target.DisplayName,
+		FileName:       body.FileName,
+		FileSize:       body.FileSize,
+		MimeType:       body.MimeType,
+	})
+	if err != nil {
+		if errors.Is(err, pipe.ErrFileTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
+			return
+		}
+		writeError(w, http.StatusBadRequest, "PIPE_CREATE_FAILED", err.Error())
+		return
+	}
+
+	downloadURL := fmt.Sprintf("/api/pipes/%s/download?token=%s", created.Offer.ID, created.DownloadToken)
+	s.hub.SendToPeer(targetPeerID, "pipe_offer", map[string]any{
+		"pipe":          created.Offer,
+		"downloadToken": created.DownloadToken,
+		"downloadUrl":   downloadURL,
+	})
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"pipe":        created.Offer,
+		"uploadToken": created.UploadToken,
+	})
+}
+
+func (s *Server) handleRejectPipe(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		PeerID string `json:"peerId"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+
+	err := s.pipes.Reject(id, strings.TrimSpace(body.PeerID))
+	if err != nil {
+		switch {
+		case errors.Is(err, pipe.ErrNotFound):
+			writeError(w, http.StatusNotFound, "PIPE_NOT_FOUND", "直通会话不存在或已结束")
+		case errors.Is(err, pipe.ErrForbidden):
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "无权操作该直通会话")
+		default:
+			writeError(w, http.StatusConflict, "INVALID_STATE", "当前状态无法拒绝该传输")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "rejected"})
+}
+
+func (s *Server) handleCancelPipe(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		PeerID string `json:"peerId"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+
+	err := s.pipes.Cancel(id, strings.TrimSpace(body.PeerID))
+	if err != nil {
+		switch {
+		case errors.Is(err, pipe.ErrNotFound):
+			writeError(w, http.StatusNotFound, "PIPE_NOT_FOUND", "直通会话不存在或已结束")
+		case errors.Is(err, pipe.ErrForbidden):
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "无权取消该直通会话")
+		default:
+			writeError(w, http.StatusConflict, "INVALID_STATE", "直通会话已结束")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+}
+
+func (s *Server) handleDownloadPipe(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+
+	err := s.pipes.ServeDownload(r.Context(), id, token, w)
+	if err != nil {
+		switch {
+		case errors.Is(err, pipe.ErrNotFound):
+			writeError(w, http.StatusNotFound, "PIPE_NOT_FOUND", "直通会话不存在或已过期")
+		case errors.Is(err, pipe.ErrForbidden):
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "下载令牌无效")
+		case errors.Is(err, pipe.ErrInvalidState):
+			writeError(w, http.StatusConflict, "INVALID_STATE", "该直通传输已被接收或已结束")
+		case errors.Is(err, pipe.ErrUploadTimeout):
+			writeError(w, http.StatusRequestTimeout, "UPLOAD_TIMEOUT", "等待发送方开始推流超时")
+		case errors.Is(err, pipe.ErrCancelled):
+			// If headers weren't written yet, return conflict; otherwise client already saw abort.
+			if w.Header().Get("Content-Disposition") == "" {
+				writeError(w, http.StatusConflict, "PIPE_CANCELLED", "直通传输已取消")
+			}
+		}
+	}
+}
+
+func (s *Server) handleUploadPipe(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+
+	written, err := s.pipes.ServeUpload(r.Context(), id, token, r.Body)
+	if err != nil {
+		switch {
+		case errors.Is(err, pipe.ErrNotFound):
+			writeError(w, http.StatusNotFound, "PIPE_NOT_FOUND", "直通会话不存在或已结束")
+		case errors.Is(err, pipe.ErrForbidden):
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "上传令牌无效")
+		case errors.Is(err, pipe.ErrInvalidState):
+			writeError(w, http.StatusConflict, "INVALID_STATE", "接收方尚未准备好或传输已结束")
+		case errors.Is(err, pipe.ErrFileTooLarge):
+			writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
+		case errors.Is(err, pipe.ErrSizeMismatch):
+			writeError(w, http.StatusBadRequest, "SIZE_MISMATCH", "上传流大小与声明不一致")
+		default:
+			writeError(w, http.StatusBadGateway, "PIPE_INTERRUPTED", "直通传输已中断")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":           "completed",
+		"bytesTransferred": written,
+	})
+}
+
+func (s *Server) notifyItemAdded(item storage.TempItem) {
+	if item.TargetPeerID != "" {
+		s.hub.SendToPeer(item.TargetPeerID, "item_added", item)
+		if item.SenderID != "" && item.SenderID != item.TargetPeerID {
+			s.hub.SendToPeer(item.SenderID, "item_added", item)
+		}
+		return
+	}
+	s.hub.BroadcastRoom(item.Room, "item_added", item, "")
+}
+
+type countingResponseWriter struct {
+	http.ResponseWriter
+	status       int
+	bytesWritten int64
+	writeErr     error
+}
+
+func (cw *countingResponseWriter) WriteHeader(code int) {
+	cw.status = code
+	cw.ResponseWriter.WriteHeader(code)
+}
+
+func (cw *countingResponseWriter) Write(p []byte) (int, error) {
+	n, err := cw.ResponseWriter.Write(p)
+	cw.bytesWritten += int64(n)
+	if err != nil {
+		cw.writeErr = err
+	}
+	return n, err
+}
+
+func (cw *countingResponseWriter) Flush() {
+	if f, ok := cw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// isFinalRangeComplete parses "bytes start-end/total" and checks whether the final byte was fully written.
+func isFinalRangeComplete(contentRange string, bytesWritten, totalSize int64) bool {
+	if !strings.HasPrefix(contentRange, "bytes ") {
+		return false
+	}
+	rest := strings.TrimPrefix(contentRange, "bytes ")
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return false
+	}
+	rangePart := rest[:slash]
+	dash := strings.IndexByte(rangePart, '-')
+	if dash <= 0 {
+		return false
+	}
+	start, err1 := strconv.ParseInt(rangePart[:dash], 10, 64)
+	end, err2 := strconv.ParseInt(rangePart[dash+1:], 10, 64)
+	if err1 != nil || err2 != nil || end < start {
+		return false
+	}
+	expectedBytes := end - start + 1
+	return end == totalSize-1 && bytesWritten == expectedBytes
+}
+
+func parseIntDefault(raw string, fallback int) int {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return fallback
+	}
+	return v
+}
+
+func humanBytes(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit && exp < 4; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGT"[exp])
+}
+

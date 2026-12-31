@@ -1,0 +1,216 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestStoreSaveDownloadBurnAndActiveProtection(t *testing.T) {
+	dir := t.TempDir()
+	// Plant a stale leftover file to verify cleanOnStart removes it.
+	leftover := filepath.Join(dir, "stale.tmp")
+	if err := os.WriteFile(leftover, []byte("old"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var removedReasons []string
+	store, err := NewStore(dir, 1024, 2048, 30*time.Minute, 24*time.Hour, true, Callbacks{
+		OnItemRemoved: func(item TempItem, reason string) {
+			mu.Lock()
+			removedReasons = append(removedReasons, reason)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Fatalf("expected leftover file to be removed on startup")
+	}
+
+	payload := []byte("hello burn after reading")
+	item, err := store.SaveFile(context.Background(), SaveFileParams{
+		Room:         "lobby",
+		FileName:     "../../evil\\中文报告.txt",
+		MimeType:     "text/plain",
+		SenderID:     "p1",
+		SenderName:   "Sender",
+		MaxDownloads: 1,
+	}, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("SaveFile failed: %v", err)
+	}
+	if item.Name != "中文报告.txt" {
+		t.Fatalf("expected sanitized filename, got %q", item.Name)
+	}
+	if len(item.Code) != 6 {
+		t.Fatalf("expected 6-char code, got %q", item.Code)
+	}
+
+	// Acquire two concurrent download handles to verify active download protection.
+	_, path1, rel1, err := store.AcquireFileForDownload(item.ID)
+	if err != nil {
+		t.Fatalf("Acquire 1 failed: %v", err)
+	}
+	_, path2, rel2, err := store.AcquireFileForDownload(item.ID)
+	if err != nil {
+		t.Fatalf("Acquire 2 failed: %v", err)
+	}
+
+	// Finish first download (triggers burn), file must still exist on disk for second download.
+	rel1(true)
+	if _, err := os.Stat(path1); err != nil {
+		t.Fatalf("file should remain on disk while second download is active: %v", err)
+	}
+	// Item should no longer be visible for new downloads.
+	if _, _, _, err := store.AcquireFileForDownload(item.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after burn, got %v", err)
+	}
+
+	// Finish second download; now physical file should be deleted and quota reclaimed.
+	data, err := os.ReadFile(path2)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("second download read mismatch: %v", err)
+	}
+	rel2(false)
+
+	if _, err := os.Stat(path2); !os.IsNotExist(err) {
+		t.Fatalf("expected file to be physically deleted after all active downloads end")
+	}
+	used, _ := store.StorageUsage()
+	if used != 0 {
+		t.Fatalf("expected used storage 0, got %d", used)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(removedReasons) != 1 || removedReasons[0] != "burned" {
+		t.Fatalf("expected single burned removal callback, got %v", removedReasons)
+	}
+}
+
+func TestStoreLimitsAndEviction(t *testing.T) {
+	dir := t.TempDir()
+	var evicted []string
+	store, err := NewStore(dir, 500, 1000, 30*time.Minute, 24*time.Hour, true, Callbacks{
+		OnItemRemoved: func(item TempItem, reason string) {
+			if reason == "evicted" {
+				evicted = append(evicted, item.ID)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Oversized single file must be rejected with ErrFileTooLarge.
+	_, err = store.SaveFile(context.Background(), SaveFileParams{
+		Room:     "lobby",
+		FileName: "too-big.bin",
+	}, bytes.NewReader(make([]byte, 501)))
+	if !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("expected ErrFileTooLarge, got %v", err)
+	}
+
+	// Save two 400-byte files (800 / 1000 used).
+	f1, err := store.SaveFile(context.Background(), SaveFileParams{Room: "lobby", FileName: "f1.bin"}, bytes.NewReader(make([]byte, 400)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	f2, err := store.SaveFile(context.Background(), SaveFileParams{Room: "lobby", FileName: "f2.bin"}, bytes.NewReader(make([]byte, 400)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Third 400-byte file should automatically evict oldest file f1.
+	f3, err := store.SaveFile(context.Background(), SaveFileParams{Room: "lobby", FileName: "f3.bin"}, bytes.NewReader(make([]byte, 400)))
+	if err != nil {
+		t.Fatalf("expected eviction to make space, got error: %v", err)
+	}
+	if len(evicted) != 1 || evicted[0] != f1.ID {
+		t.Fatalf("expected f1 (%s) to be evicted, got %v", f1.ID, evicted)
+	}
+	used, _ := store.StorageUsage()
+	if used != 800 {
+		t.Fatalf("expected used storage 800, got %d", used)
+	}
+
+	// Lock both remaining files as active downloads; uploading 400 bytes must now fail with ErrStorageFull.
+	_, _, rel2, err := store.AcquireFileForDownload(f2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, rel3, err := store.AcquireFileForDownload(f3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel2(false)
+	defer rel3(false)
+
+	_, err = store.SaveFile(context.Background(), SaveFileParams{Room: "lobby", FileName: "f4.bin"}, bytes.NewReader(make([]byte, 400)))
+	if !errors.Is(err, ErrStorageFull) {
+		t.Fatalf("expected ErrStorageFull when active downloads pin quota, got %v", err)
+	}
+}
+
+func TestStoreExpirationAndTextVisibility(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 1024, 2048, 30*time.Minute, 24*time.Hour, true, Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Save a public text and a targeted text.
+	pub, err := store.SaveText(SaveTextParams{
+		Room:       "room1",
+		Content:    "public note",
+		SenderID:   "p1",
+		SenderName: "Alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := store.SaveText(SaveTextParams{
+		Room:         "room1",
+		Content:      "secret for p2",
+		SenderID:     "p1",
+		SenderName:   "Alice",
+		TargetPeerID: "p2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := store.ListVisible("room1", "p3"); len(got) != 1 || got[0].ID != pub.ID {
+		t.Fatalf("p3 should only see public item, got %+v", got)
+	}
+	if got := store.ListVisible("room1", "p2"); len(got) != 2 {
+		t.Fatalf("p2 should see both public and targeted item, got %d", len(got))
+	}
+
+	// Force expiration and run sweep.
+	store.mu.Lock()
+	store.entries[priv.ID].item.ExpiresAt = time.Now().UTC().Add(-time.Second)
+	store.mu.Unlock()
+
+	cleaned := store.CleanupExpired()
+	if cleaned != 1 {
+		t.Fatalf("expected 1 expired item cleaned, got %d", cleaned)
+	}
+	if _, err := store.GetByCode(priv.Code); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected expired code to be gone, got %v", err)
+	}
+	if !strings.Contains(ContentDispositionHeader("测试 报告.pdf"), "filename*=UTF-8''") {
+		t.Fatalf("expected RFC5987 UTF-8 header encoding")
+	}
+}
+
