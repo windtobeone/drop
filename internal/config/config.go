@@ -10,8 +10,10 @@ import (
 	"time"
 )
 
+// Version can be overridden at build time via -ldflags "-X drop/internal/config.Version=...".
+var Version = "1.0.0"
+
 const (
-	Version     = "1.0.0"
 	DefaultRoom = "lobby"
 
 	DefaultMaxFileSize = int64(5) << 30  // 5 GiB

@@ -1,0 +1,40 @@
+# 生产机零源码部署编排文件（直接拉取 GitHub Actions 构建好的 GHCR 多架构镜像）
+# 使用方式：
+#   1. 在生产机下载本文件：
+#      curl -fsSL https://raw.githubusercontent.com/windtobeone/drop/main/docker-compose.prod.yml -o docker-compose.yml
+#   2. 可选创建 .env 设置端口与扫码基址：
+#      DROP_PORT=8090
+#      DROP_PUBLIC_URL=http://<生产机IP>:8090
+#   3. 启动或升级：
+#      docker compose pull && docker compose up -d
+
+services:
+  drop:
+    image: ${DROP_IMAGE:-ghcr.io/windtobeone/drop:latest}
+    container_name: drop
+    restart: unless-stopped
+    ports:
+      - "${DROP_PORT:-8080}:8080"
+    environment:
+      DROP_ADDR: ":8080"
+      DROP_DATA_DIR: "/data/tmp"
+      DROP_MAX_FILE_SIZE: "${DROP_MAX_FILE_SIZE:-5GB}"
+      DROP_MAX_STORAGE: "${DROP_MAX_STORAGE:-10GB}"
+      DROP_DEFAULT_TTL: "${DROP_DEFAULT_TTL:-30m}"
+      DROP_MAX_TTL: "${DROP_MAX_TTL:-24h}"
+      DROP_CLEANUP_INTERVAL: "${DROP_CLEANUP_INTERVAL:-15s}"
+      DROP_CLEAN_ON_START: "${DROP_CLEAN_ON_START:-true}"
+      DROP_PIPE_TIMEOUT: "${DROP_PIPE_TIMEOUT:-60s}"
+      DROP_PUBLIC_URL: "${DROP_PUBLIC_URL:-}"
+      # 如需容器直接提供 HTTPS，挂载证书目录并配置以下两项：
+      # DROP_TLS_CERT: "/certs/cert.pem"
+      # DROP_TLS_KEY: "/certs/key.pem"
+    volumes:
+      - drop_tmp:/data/tmp
+      # - /etc/drop/certs:/certs:ro
+    # 如需将临时暂存也放在内存盘（0 物理硬盘写入），可注释掉上面的 volumes 并启用 tmpfs：
+    # tmpfs:
+    #   - /data/tmp:rw,size=4g,mode=1777
+
+volumes:
+  drop_tmp:

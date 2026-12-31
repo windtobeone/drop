@@ -2,7 +2,8 @@
 
 轻量、免登录、HTTP / HTTPS 100% 一致可用的局域网文件与文本互传服务。借鉴 PairDrop 极简直观的设备雷达交互，融合**零落盘内存管道直通**与**自动清理临时暂存**两种模式，单二进制开箱即用。
 
-> 完整系统架构、状态机与 API 契约文档见：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+> 完整系统架构、状态机与 API 契约文档见：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)  
+> 生产机零源码部署与运维手册（Docker / 物理机 / Nginx 反代 / 回滚）见：[docs/PRODUCTION_DEPLOY.md](docs/PRODUCTION_DEPLOY.md)
 
 ---
 
@@ -20,7 +21,32 @@
 
 ---
 
-## 部署方式一：Docker / Docker Compose
+## 生产机零源码部署（推荐 · 由 GitHub Actions 自动构建）
+
+生产服务器无需拉取任何代码、无需安装 Go 或 Node.js，直接运行单条命令即可完成部署与升级（完整说明见 [docs/PRODUCTION_DEPLOY.md](docs/PRODUCTION_DEPLOY.md)）：
+
+### 方式一：Docker 一条命令部署（GHCR 多架构镜像 `amd64/arm64`）
+
+```bash
+docker run -d --name drop --restart unless-stopped \
+  -p 8090:8080 \
+  -e DROP_PUBLIC_URL=http://<生产机IP>:8090 \
+  -v drop_tmp:/data/tmp \
+  ghcr.io/windtobeone/drop:latest
+```
+
+或仅下载单文件 [docker-compose.prod.yml](docker-compose.prod.yml) 管理，升级只需 `docker compose pull && docker compose up -d`。
+
+### 方式二：物理机无 Docker 一条命令部署（GitHub Releases 单二进制 + systemd）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/windtobeone/drop/main/scripts/install.sh | \
+  sudo DROP_PORT=8090 DROP_PUBLIC_URL=http://<生产机IP>:8090 sh
+```
+
+---
+
+## 本地源码构建：Docker / Docker Compose
 
 ```bash
 docker compose up -d --build

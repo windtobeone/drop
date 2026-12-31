@@ -81,9 +81,17 @@ flowchart TB
 │       └── dist/                # 前端构建产物目录（仓库保留 .gitkeep，构建时填充）
 ├── web/                         # React + Vite + TypeScript + Tailwind 前端项目
 ├── deploy/drop.service          # 物理机 systemd 配置模板
-├── scripts/build.sh             # 一键构建前端与静态 Go 单二进制脚本
-├── Dockerfile                   # 多阶段构建极简容器镜像
-├── docker-compose.yml           # Docker Compose 部署编排
+├── docs/
+│   ├── ARCHITECTURE.md          # 本架构与 API 契约文档
+│   └── PRODUCTION_DEPLOY.md     # 生产机零源码部署与运维手册
+├── .github/workflows/
+│   └── release.yml              # GitHub Actions CI/CD：测试门禁 + GHCR 多架构镜像 + Releases 二进制
+├── scripts/
+│   ├── build.sh                 # 本地一键构建前端与静态 Go 单二进制脚本
+│   └── install.sh               # 生产物理机零源码一键安装/升级/卸载脚本（systemd + SHA256）
+├── Dockerfile                   # 多阶段构建极简容器镜像（含 OCI 仓库元标签与版本注入）
+├── docker-compose.yml           # 本地源码构建编排
+├── docker-compose.prod.yml      # 生产机零源码预构建镜像编排（直拉 GHCR）
 └── README.md                    # 项目简介与快速部署指南
 ```
 
@@ -361,19 +369,16 @@ stateDiagram-v2
 
 ---
 
-## 11. 部署方案契约
+## 11. 部署与 CI/CD 契约（方案 C：零源码双交付）
 
-### 11.1 Docker 部署
-- 多阶段 `Dockerfile`：
-  1. `node:20-alpine` 编译 React 前端（`web/dist`）；
-  2. `golang:1.23-alpine` 开启 `CGO_ENABLED=0` 嵌入前端并静态编译 `drop` 单二进制；
-  3. `alpine:latest` 运行态镜像（含 `ca-certificates`、`tzdata`，非 root 运行用户，镜像体积约 20~25MB）。
-- 提供 `docker-compose.yml`，默认暴露 `${DROP_PORT:-8080}:8080`、支持通过 `.env` 或环境变量传入 `DROP_PUBLIC_URL`，挂载命名卷 `drop_tmp:/data/tmp`（自动继承非 root 用户权限，同时注释给出宿主机目录与内存盘 `tmpfs` 范例），镜像内置 `HEALTHCHECK`。
+通过 `.github/workflows/release.yml` 借助 GitHub Actions 自动完成测试门禁（Go `go vet` / `go test -race` + 前端 `tsc --noEmit` / `vite build`）并自动产出两类零源码部署制品（无需配置额外 Secret，复用内置 `GITHUB_TOKEN`）：
 
-### 11.2 物理机直接部署
-- 提供 `scripts/build.sh` 一键构建脚本：编译前端产物至 `internal/web/dist/` 并编译静态 `bin/drop` 单二进制（本机有 Go 则直编，无 Go 自动调用 Docker `golang:1.23-alpine` 容器编译）。
-- 运行示例：
-  - 纯 HTTP：`./bin/drop -addr :8080`
-  - 内置 HTTPS：`./bin/drop -addr :8443 -tls-cert /path/to/cert.pem -tls-key /path/to/key.pem`
-- 提供 `deploy/drop.service` 标准 systemd 单元模板。
+### 11.1 GitHub Actions 自动构建与制品
+- **GHCR 多架构容器镜像**（`ghcr.io/windtobeone/drop`）：支持 `linux/amd64` 与 `linux/arm64`；推送 `main` 更新 `:latest` 与 `:sha-<短哈希>`，推送 `v*` Tag 额外发布 `:vX.Y.Z` / `:X.Y`。`Dockerfile` 内置 `org.opencontainers.image.source` OCI 标签并支持 `BUILD_VERSION` 注入 `drop/internal/config.Version`。
+- **GitHub Releases 静态单二进制**：推送 `main` 同步刷新滚动版本 `latest` Release，推送 `v*` Tag 创建不可变版本 Release，随附 `drop-linux-amd64`、`drop-linux-arm64` 与 `SHA256SUMS`。
+
+### 11.2 生产机零源码部署（完整运维手册见 `docs/PRODUCTION_DEPLOY.md`）
+- **Docker 生产部署**：无需拉取源码，使用 `docker run` 一条命令或单文件 `docker-compose.prod.yml` 直拉 `ghcr.io/windtobeone/drop:latest` 启动；后续升级只需 `docker pull` / `docker compose pull && docker compose up -d`。
+- **物理机单二进制部署**：生产机无需源码与 Docker，直接运行 `curl -fsSL https://raw.githubusercontent.com/windtobeone/drop/main/scripts/install.sh | sudo DROP_PORT=8090 DROP_PUBLIC_URL=http://<生产机IP>:8090 sh`，自动识别架构、从 GitHub Releases 下载并校验 `SHA256SUMS`、配置 `/etc/drop/drop.env` 与 `systemd` 开机自启（重复执行即可原地升级并保留原配置）。
+- **本地源码构建**：仍保留 `scripts/build.sh` 与 `docker-compose.yml` 供本地开发调试使用。
 
