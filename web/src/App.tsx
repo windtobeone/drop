@@ -817,6 +817,7 @@ export default function App() {
               transferMode={transferMode}
               onChangeMode={handleChangeMode}
               onToggleSelectPeer={handleToggleSelectPeer}
+              onSetSelectedPeerIds={setSelectedPeerIds}
               onSelectAllPeers={handleSelectAllPeers}
               onClearSelection={handleClearSelection}
               onSendFilesToPeers={(targets, files) => void handleSendFilesToPeers(targets, files)}

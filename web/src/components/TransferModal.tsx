@@ -345,6 +345,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
         subtitle={textModalSubtitle}
         size="sm"
         closeOnBackdrop={false}
+        initialFocusRef={peerTextRef}
         onClose={handleCloseTextDialog}
         footer={
           <>

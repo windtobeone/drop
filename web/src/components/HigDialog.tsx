@@ -28,6 +28,7 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
  * Web Admin HIG compliant modal dialog:
  * - Event-based background scroll lock (NEVER toggles overflow: hidden on html/body)
  * - Real Tab / Shift+Tab focus trap + focus return on close
+ * - Initial focus runs strictly once on open transition (never steals focus on typing re-renders)
  * - Left-aligned footer; supports Plan B alert-destructive initial focus on Cancel
  */
 export const HigDialog: React.FC<HigDialogProps> = ({
@@ -48,31 +49,68 @@ export const HigDialog: React.FC<HigDialogProps> = ({
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const lastActiveRef = useRef<HTMLElement | null>(null);
 
+  // Keep latest callbacks/props in refs so re-renders (e.g. typing in an input) never re-trigger initial focus.
+  const onCloseRef = useRef(onClose);
+  const closeOnEscRef = useRef(closeOnEsc);
+  const initialFocusRefHolder = useRef(initialFocusRef);
+
+  onCloseRef.current = onClose;
+  closeOnEscRef.current = closeOnEsc;
+  initialFocusRefHolder.current = initialFocusRef;
+
+  // Effect 1: Focus acquisition & restoration strictly bound to `open` transitions only.
   useEffect(() => {
     if (!open) return;
 
     lastActiveRef.current = document.activeElement as HTMLElement | null;
 
     const focusTimer = window.requestAnimationFrame(() => {
-      if (initialFocusRef?.current) {
-        initialFocusRef.current.focus();
+      const explicitTarget = initialFocusRefHolder.current?.current;
+      if (explicitTarget) {
+        explicitTarget.focus();
         return;
       }
       const container = backdropRef.current;
       if (!container) return;
-      const focusables = getFocusableElements(container);
-      if (focusables.length > 0) {
-        focusables[0].focus();
+
+      // Prefer first focusable control inside dialog body or footer rather than the top-right close icon.
+      const bodyEl = container.querySelector<HTMLElement>('.hig-dialog-body');
+      const bodyFocusables = bodyEl ? getFocusableElements(bodyEl) : [];
+      if (bodyFocusables.length > 0) {
+        bodyFocusables[0].focus();
+        return;
+      }
+      const footerEl = container.querySelector<HTMLElement>('.hig-dialog-footer');
+      const footerFocusables = footerEl ? getFocusableElements(footerEl) : [];
+      if (footerFocusables.length > 0) {
+        footerFocusables[0].focus();
+        return;
+      }
+      const allFocusables = getFocusableElements(container);
+      if (allFocusables.length > 0) {
+        allFocusables[0].focus();
       }
     });
+
+    return () => {
+      window.cancelAnimationFrame(focusTimer);
+      if (lastActiveRef.current && typeof lastActiveRef.current.focus === 'function') {
+        lastActiveRef.current.focus();
+      }
+    };
+  }, [open]);
+
+  // Effect 2: Keyboard trap (Esc / Tab) & event-based background scroll guard while open.
+  useEffect(() => {
+    if (!open) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       const container = backdropRef.current;
       if (!container) return;
 
-      if (e.key === 'Escape' && closeOnEsc) {
+      if (e.key === 'Escape' && closeOnEscRef.current) {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
 
@@ -91,7 +129,6 @@ export const HigDialog: React.FC<HigDialogProps> = ({
         return;
       }
 
-      // Block background scroll keys without mutating html/body overflow
       if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) {
         const target = e.target as HTMLElement | null;
         const tag = target?.tagName || '';
@@ -132,15 +169,11 @@ export const HigDialog: React.FC<HigDialogProps> = ({
     window.addEventListener('touchmove', guardBackgroundScroll, { passive: false });
 
     return () => {
-      window.cancelAnimationFrame(focusTimer);
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('wheel', guardBackgroundScroll);
       window.removeEventListener('touchmove', guardBackgroundScroll);
-      if (lastActiveRef.current && typeof lastActiveRef.current.focus === 'function') {
-        lastActiveRef.current.focus();
-      }
     };
-  }, [open, closeOnEsc, onClose, initialFocusRef]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -193,4 +226,3 @@ export const HigDialog: React.FC<HigDialogProps> = ({
     </div>
   );
 };
-

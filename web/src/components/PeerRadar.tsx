@@ -1,7 +1,8 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   Check,
+  CheckSquare,
   Edit3,
   FileUp,
   Laptop,
@@ -20,12 +21,20 @@ interface PeerRadarProps {
   transferMode: TransferMode;
   onChangeMode: (mode: TransferMode) => void;
   onToggleSelectPeer: (peerId: string) => void;
+  onSetSelectedPeerIds: (peerIds: string[]) => void;
   onSelectAllPeers: () => void;
   onClearSelection: () => void;
   onSendFilesToPeers: (peers: PeerInfo[], files: File[]) => void;
   onOpenTextToPeers: (peers: PeerInfo[]) => void;
   onRenameSelf: (name: string) => void;
   onOpenLanQr: () => void;
+}
+
+interface MarqueeBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
 }
 
 function DeviceIcon({ type, className }: { type: DeviceType; className?: string }) {
@@ -41,6 +50,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
   transferMode,
   onChangeMode,
   onToggleSelectPeer,
+  onSetSelectedPeerIds,
   onSelectAllPeers,
   onClearSelection,
   onSendFilesToPeers,
@@ -50,7 +60,13 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const selectedTargetsRef = useRef<PeerInfo[]>([]);
+  const radarSectionRef = useRef<HTMLElement | null>(null);
+  const peerCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const suppressNextClickRef = useRef(false);
+
   const [dragTargetId, setDragTargetId] = useState<string | null>(null);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [marqueeBox, setMarqueeBox] = useState<MarqueeBox | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
 
@@ -58,6 +74,19 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
   const selectedSet = new Set(selectedPeerIds);
   const selectedPeers = otherPeers.filter((p) => selectedSet.has(p.id));
   const allSelected = otherPeers.length > 0 && selectedPeers.length === otherPeers.length;
+
+  // Keep latest values in refs for global mousemove/mouseup marquee listeners
+  const selectedIdsRef = useRef<string[]>(selectedPeerIds);
+  selectedIdsRef.current = selectedPeerIds;
+  const onSetSelectedRef = useRef(onSetSelectedPeerIds);
+  onSetSelectedRef.current = onSetSelectedPeerIds;
+
+  // Auto-exit multi-select mode when room drops to <= 1 other peer
+  useEffect(() => {
+    if (otherPeers.length < 2 && multiSelectMode) {
+      setMultiSelectMode(false);
+    }
+  }, [otherPeers.length, multiSelectMode]);
 
   const pickFilesForTargets = (targets: PeerInfo[]) => {
     selectedTargetsRef.current = targets;
@@ -72,7 +101,13 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
     const targets = selectedTargetsRef.current;
     if (targets.length > 0 && files.length > 0) {
       onSendFilesToPeers(targets, files);
+      setMultiSelectMode(false);
     }
+  };
+
+  const handleClearAll = () => {
+    setMultiSelectMode(false);
+    onClearSelection();
   };
 
   const startEditName = () => {
@@ -90,9 +125,97 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
     setEditingName(false);
   };
 
+  // Rubber-band / Marquee mouse drag selection inside radar area
+  const handleRadarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    if (e.button !== 0 || otherPeers.length === 0) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'button, input, textarea, select, a, form, [data-no-marquee="true"]'
+      )
+    ) {
+      return;
+    }
+
+    const section = radarSectionRef.current;
+    if (!section) return;
+
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+    const baseSelection = additive ? [...selectedIdsRef.current] : [];
+    let isDraggingMarquee = false;
+
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const dx = moveEvent.clientX - startClientX;
+      const dy = moveEvent.clientY - startClientY;
+
+      if (!isDraggingMarquee) {
+        if (Math.hypot(dx, dy) < 6) return;
+        isDraggingMarquee = true;
+        window.getSelection()?.removeAllRanges();
+      }
+
+      const secRect = section.getBoundingClientRect();
+      const clampedX = Math.max(secRect.left, Math.min(secRect.right, moveEvent.clientX));
+      const clampedY = Math.max(secRect.top, Math.min(secRect.bottom, moveEvent.clientY));
+
+      const leftClient = Math.min(startClientX, clampedX);
+      const rightClient = Math.max(startClientX, clampedX);
+      const topClient = Math.min(startClientY, clampedY);
+      const bottomClient = Math.max(startClientY, clampedY);
+
+      setMarqueeBox({
+        left: leftClient - secRect.left,
+        top: topClient - secRect.top,
+        width: rightClient - leftClient,
+        height: bottomClient - topClient,
+      });
+
+      const hits = new Set<string>(baseSelection);
+      peerCardRefs.current.forEach((cardEl, peerId) => {
+        const r = cardEl.getBoundingClientRect();
+        const intersects = !(
+          r.right < leftClient ||
+          r.left > rightClient ||
+          r.bottom < topClient ||
+          r.top > bottomClient
+        );
+        if (intersects) {
+          hits.add(peerId);
+        }
+      });
+
+      onSetSelectedRef.current(Array.from(hits));
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      if (isDraggingMarquee) {
+        setMarqueeBox(null);
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 80);
+      }
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  const isSelectionActive = multiSelectMode || selectedPeers.length > 0;
+
   return (
     <>
-      <section className="hig-card flex flex-col justify-between relative overflow-hidden min-h-[440px] lg:min-h-[580px]">
+      <section
+        ref={radarSectionRef}
+        onMouseDown={handleRadarMouseDown}
+        className={`hig-card flex flex-col justify-between relative overflow-hidden min-h-[440px] lg:min-h-[580px] ${
+          marqueeBox ? 'drop-radar-selecting' : ''
+        }`}
+      >
         {/* Subtle HIG radar rings */}
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
           <div className="relative w-[400px] h-[400px] sm:w-[480px] sm:h-[480px]">
@@ -102,12 +225,31 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
           </div>
         </div>
 
+        {/* Live Mouse Marquee Selection Overlay */}
+        {marqueeBox && (
+          <div
+            className="drop-marquee-box"
+            aria-hidden="true"
+            style={{
+              left: `${marqueeBox.left}px`,
+              top: `${marqueeBox.top}px`,
+              width: `${marqueeBox.width}px`,
+              height: `${marqueeBox.height}px`,
+            }}
+          />
+        )}
+
         {/* Header & HIG Segmented Control */}
-        <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div
+          data-no-marquee="true"
+          className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
           <div>
             <h2 className="hig-section-title">在线设备雷达</h2>
             <p className="hig-caption mt-1">
-              点选/拖拽发给单台设备，或勾选多台设备精准群发（未选设备不可见）
+              {isSelectionActive
+                ? '多选模式中：点击卡片或鼠标拖拽框选设备，底部可一键精准群发'
+                : '点选/拖拽发给单台设备，或直接按住鼠标左键拉框圈选多台设备群发'}
             </p>
           </div>
 
@@ -139,13 +281,13 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
           </div>
         </div>
 
-        {/* Mode Explanation Banner + Multi-select All Toggle */}
-        <div className="relative z-10 mt-3 hig-banner items-center">
+        {/* Mode Explanation Banner + Multi-select / Select-All Controls */}
+        <div data-no-marquee="true" className="relative z-10 mt-3 hig-banner items-center">
           <div className="flex items-center gap-2 hig-caption text-text-primary min-w-0">
             {transferMode === 'pipe' ? (
               <>
                 <Zap className="w-4 h-4 text-accent-text shrink-0" />
-                <span>直通模式：纯内存流实时透传，0 字节写盘；多选时自动并发独立直通互不阻塞</span>
+                <span>直通模式：纯内存流实时透传，0 字节写盘；拉框或多选时并发独立直通互不阻塞</span>
               </>
             ) : (
               <>
@@ -155,22 +297,40 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
             )}
           </div>
           {otherPeers.length >= 2 && (
-            <button
-              type="button"
-              onClick={allSelected ? onClearSelection : onSelectAllPeers}
-              className="hig-btn shrink-0"
-              data-variant="ghost"
-              data-size="sm"
-            >
-              {allSelected ? '取消全选' : '全选设备'}
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (multiSelectMode) {
+                    handleClearAll();
+                  } else {
+                    setMultiSelectMode(true);
+                  }
+                }}
+                className="hig-btn"
+                data-variant={multiSelectMode ? 'secondary' : 'ghost'}
+                data-size="sm"
+              >
+                <CheckSquare className="w-3.5 h-3.5 text-accent-text" />
+                {multiSelectMode ? '退出多选' : '多选设备'}
+              </button>
+              <button
+                type="button"
+                onClick={allSelected ? handleClearAll : onSelectAllPeers}
+                className="hig-btn"
+                data-variant="ghost"
+                data-size="sm"
+              >
+                {allSelected ? '取消全选' : '全选设备'}
+              </button>
+            </div>
           )}
         </div>
 
         {/* Discovered Peers Grid */}
         <div className="relative z-10 flex-1 flex items-center justify-center py-6">
           {otherPeers.length === 0 ? (
-            <div className="text-center max-w-xs mx-auto">
+            <div data-no-marquee="true" className="text-center max-w-xs mx-auto">
               <div className="w-14 h-14 rounded-lg bg-accent-subtle text-accent-text flex items-center justify-center mx-auto mb-3">
                 <QrCode className="w-7 h-7" />
               </div>
@@ -199,12 +359,16 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
                 return (
                   <div
                     key={peer.id}
+                    ref={(el) => {
+                      if (el) peerCardRefs.current.set(peer.id, el);
+                      else peerCardRefs.current.delete(peer.id);
+                    }}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        if (selectedPeers.length > 0) {
+                        if (isSelectionActive) {
                           onToggleSelectPeer(peer.id);
                         } else {
                           pickFilesForTargets([peer]);
@@ -229,12 +393,14 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
                         const targets =
                           isSelected && selectedPeers.length > 1 ? selectedPeers : [peer];
                         onSendFilesToPeers(targets, files);
+                        setMultiSelectMode(false);
                       }
                     }}
                     data-drag-over={isDragOver ? 'true' : undefined}
                     data-selected={isSelected ? 'true' : undefined}
-                    onClick={() => {
-                      if (selectedPeers.length > 0) {
+                    onClick={(e) => {
+                      if (suppressNextClickRef.current) return;
+                      if (isSelectionActive || e.ctrlKey || e.metaKey || e.shiftKey) {
                         onToggleSelectPeer(peer.id);
                       } else {
                         pickFilesForTargets([peer]);
@@ -242,18 +408,23 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
                     }}
                     className="drop-peer-tile relative p-4 flex flex-col items-center text-center cursor-pointer"
                   >
-                    {/* Top-left HIG Checkbox for multi-select broadcast */}
+                    {/* Enlarged 36x36px (44x44px touch) checkbox hit area */}
                     <div
-                      className="absolute top-2.5 left-2.5"
-                      onClick={(e) => e.stopPropagation()}
+                      data-no-marquee="true"
+                      className="drop-checkbox-hit"
+                      data-tooltip={isSelected ? '取消勾选' : '勾选以多选群发'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSelectPeer(peer.id);
+                      }}
                     >
                       <input
                         type="checkbox"
                         checked={isSelected}
-                        onChange={() => onToggleSelectPeer(peer.id)}
+                        onChange={() => {}}
+                        tabIndex={-1}
                         aria-label={`勾选 ${peer.displayName} 用于群发`}
-                        data-tooltip={isSelected ? '取消勾选' : '勾选以多选群发'}
-                        className="hig-checkbox"
+                        className="hig-checkbox pointer-events-none"
                       />
                     </div>
 
@@ -265,7 +436,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
                         e.stopPropagation();
                         onOpenTextToPeers([peer]);
                       }}
-                      className="hig-btn hig-btn-icon absolute top-2 right-2"
+                      className="hig-btn hig-btn-icon absolute top-1.5 right-1.5"
                       data-variant="ghost"
                       data-size="sm"
                     >
@@ -284,7 +455,11 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
                           : transferMode === 'pipe'
                             ? '松手直通发送'
                             : '松手暂存发送'
-                        : peer.deviceLabel}
+                        : isSelectionActive
+                          ? isSelected
+                            ? '已选中 · 点击取消'
+                            : '点击勾选加入群发'
+                          : peer.deviceLabel}
                     </div>
                   </div>
                 );
@@ -294,7 +469,10 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
         </div>
 
         {/* Self Identity Bar */}
-        <div className="relative z-10 pt-3 border-t border-border-subtle flex items-center justify-between gap-3">
+        <div
+          data-no-marquee="true"
+          className="relative z-10 pt-3 border-t border-border-subtle flex items-center justify-between gap-3"
+        >
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-md bg-bg-subtle text-accent-text flex items-center justify-center shrink-0">
               <DeviceIcon type={self?.deviceType || 'desktop'} className="w-4 h-4" />
@@ -386,7 +564,10 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onOpenTextToPeers(selectedPeers)}
+              onClick={() => {
+                onOpenTextToPeers(selectedPeers);
+                setMultiSelectMode(false);
+              }}
               className="hig-btn"
               data-variant="secondary"
               data-size="sm"
@@ -396,7 +577,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
             </button>
             <button
               type="button"
-              onClick={onClearSelection}
+              onClick={handleClearAll}
               className="hig-btn"
               data-variant="ghost"
               data-size="sm"

@@ -325,12 +325,12 @@ stateDiagram-v2
    - 所有表单、普通 Modal 底栏及卡片操作区按钮统一左对齐，顺序为 `[主操作 Primary] [次要/取消 Secondary]`，同视觉分组最多 1 个 `Primary` 按钮；所有按钮文案采用“动词 + 宾语”（严禁“确定/确认/提交/OK”）。
    - 销毁暂存文件/文本等不可逆高危操作必须通过 Plan B 确认弹窗（`data-variant="alert-destructive"`）：底部左对齐且顺序反转为 `[取消 (secondary)] [确认销毁 (destructive)]`，打开时初始焦点强制锁定在 `[取消]`，点击遮罩不自动关闭。
 4. **弹窗滚动锁、焦点陷阱、零 CLS 表单与单例 Toast**：
-   - 统一封装 `HigDialog`：严禁修改 `html`/`body` 的 `overflow: hidden`（保护 Sticky Header 零位移），采用 `.hig-dialog-body` `overscroll-behavior: contain` + 事件级 `wheel`/`touchmove` 拦截 + `Tab`/`Shift+Tab` 焦点陷阱 + 关闭归还焦点。
+   - 统一封装 `HigDialog`：严禁修改 `html`/`body` 的 `overflow: hidden`（保护 Sticky Header 零位移），采用 `.hig-dialog-body` `overscroll-behavior: contain` + 事件级 `wheel`/`touchmove` 拦截 + `Tab`/`Shift+Tab` 焦点陷阱 + 关闭归还焦点；初始聚焦逻辑严格仅在 `open` 切换时执行一次（绝不因父组件输入重渲染抢回焦点），且未显式指定 `initialFocusRef` 时优先聚焦 `.hig-dialog-body` 首个可交互控件而非右上角关闭按钮。
    - 表单字段统一顶部 `.hig-label` + 固定 `20px` 高度 `.hig-field-msg` 占位槽（Hint/Error 原地切换，`onBlur` 首报 + `onChange` 实时消错），报错零跳动。
    - Toast 严格执行全局单例原地顶替（`.hig-toast-region` + `.hig-toast` + `data-updating`，最多 1 条、3000ms 自动消隐），且绝不对主题切换、Tab 切换等即时 UI 变更弹多余 Toast。
    - 所有纯图标按钮接入即时深色胶囊 `HigTooltip`（`[data-tooltip]` + `aria-label`，视口定位防裁剪）。
    - 房间暂存栏支持内容筛选并严格区分“初始无数据空状态”与“筛选无结果空状态（含一键清空筛选条件）”。
-   - **在线设备雷达多选精准群发**：设备卡片左上角提供标准 `.hig-checkbox` 复选框（多于 1 台设备时顶栏提供“全选设备 / 取消全选”），勾选 ≥ 1 台设备时底部居中浮出 `.hig-floating-bar.hig-glass` 批量操作条（`已选 N 台设备` + `[发送文件 (Primary)] [发送纯文本 (Secondary)] [清空选择 (Ghost)]`）。临时暂存模式下 1 次上传精准仅所选 N 人可见；零落盘直通模式下同时向所选 N 人并发发起独立直通管道（前端进度栏支持多路并发展示与独立取消）。
+   - **在线设备雷达多选精准群发（方案 A）**：支持在雷达区按住鼠标左键直接拉框圈选多台设备（支持 `Shift`/`Ctrl`/`Cmd` 累加）；设备卡片左上角提供扩大热区（`36×36px`，触屏 `44×44px`）的 `.hig-checkbox` 复选框；顶栏提供「多选设备 / 退出多选」与「全选设备 / 取消全选」（开启多选态、已选 ≥ 1 台或按住 `Ctrl`/`Cmd` 点卡片时点击卡片任意位置均为切换勾选，非多选态保留 1 对 1 秒发与外部拖拽发送）；勾选 ≥ 1 台设备时底部居中浮出 `.hig-floating-bar.hig-glass` 批量操作条。临时暂存模式下 1 次上传精准仅所选 N 人可见；零落盘直通模式下同时向所选 N 人并发发起独立直通管道（前端进度栏支持多路并发展示与独立取消）。
 
 ---
 
@@ -346,14 +346,14 @@ stateDiagram-v2
 
 ## 11. 部署方案契约
 
-### 10.1 Docker 部署
+### 11.1 Docker 部署
 - 多阶段 `Dockerfile`：
   1. `node:20-alpine` 编译 React 前端（`web/dist`）；
   2. `golang:1.23-alpine` 开启 `CGO_ENABLED=0` 嵌入前端并静态编译 `drop` 单二进制；
   3. `alpine:latest` 运行态镜像（含 `ca-certificates`、`tzdata`，非 root 运行用户，镜像体积约 20~25MB）。
 - 提供 `docker-compose.yml`，默认暴露 `${DROP_PORT:-8080}:8080`、支持通过 `.env` 或环境变量传入 `DROP_PUBLIC_URL`，挂载命名卷 `drop_tmp:/data/tmp`（自动继承非 root 用户权限，同时注释给出宿主机目录与内存盘 `tmpfs` 范例），镜像内置 `HEALTHCHECK`。
 
-### 10.2 物理机直接部署
+### 11.2 物理机直接部署
 - 提供 `scripts/build.sh` 一键构建脚本：编译前端产物至 `internal/web/dist/` 并编译静态 `bin/drop` 单二进制（本机有 Go 则直编，无 Go 自动调用 Docker `golang:1.23-alpine` 容器编译）。
 - 运行示例：
   - 纯 HTTP：`./bin/drop -addr :8080`
