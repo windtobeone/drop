@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
+  Check,
   CheckCircle2,
   Copy,
   Download,
@@ -83,8 +84,8 @@ interface TransferModalProps {
   onClosePickup: () => void;
   onCloseCreatedPrivate: () => void;
   onShowPrivateItemQr: (item: TempItem) => void;
-  onCopyText: (content: string) => void;
-  onCopyCode: (code: string) => void;
+  onCopyText: (content: string) => Promise<boolean>;
+  onCopyCode: (code: string) => Promise<boolean>;
   onCancelDelete: () => void;
   onConfirmDelete: (item: TempItem) => Promise<void>;
 }
@@ -125,10 +126,15 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   const [peerText, setPeerText] = useState('');
   const [peerTextError, setPeerTextError] = useState('');
   const [sendingPeerText, setSendingPeerText] = useState(false);
+  const [copiedPrivateCode, setCopiedPrivateCode] = useState(false);
   const [deselectedIds, setDeselectedIds] = useState<Set<string>>(() => new Set());
 
   const peerTextRef = useRef<HTMLTextAreaElement | null>(null);
   const cancelDeleteBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setCopiedPrivateCode(false);
+  }, [createdPrivateItem?.id]);
 
   // Group all pending/active incoming offers from the leading sender into one dialog
   const primarySenderId = incomingOffers[0]?.offer.senderId || '';
@@ -854,8 +860,9 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onCopyText(pickupItem.textContent);
-                    onClosePickup();
+                    void onCopyText(pickupItem.textContent).then((ok) => {
+                      if (ok) onClosePickup();
+                    });
                   }}
                   className="hig-btn"
                   data-variant="primary"
@@ -906,13 +913,24 @@ export const TransferModal: React.FC<TransferModalProps> = ({
             <>
               <button
                 type="button"
-                onClick={() => onCopyCode(createdPrivateItem.code)}
+                onClick={() => {
+                  void onCopyCode(createdPrivateItem.code).then((ok) => {
+                    if (ok) {
+                      setCopiedPrivateCode(true);
+                      window.setTimeout(() => setCopiedPrivateCode(false), 1600);
+                    }
+                  });
+                }}
                 className="hig-btn"
                 data-variant="primary"
                 data-size="md"
               >
-                <Copy className="w-4 h-4" />
-                复制取件码
+                {copiedPrivateCode ? (
+                  <Check className="w-4 h-4" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
+                {copiedPrivateCode ? '已复制取件码' : '复制取件码'}
               </button>
               {createdPrivateItem.kind === 'file' && (
                 <button

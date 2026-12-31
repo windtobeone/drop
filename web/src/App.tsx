@@ -496,15 +496,6 @@ export default function App() {
               if (prev.some((x) => x.id === item.id)) return prev;
               return [item, ...prev];
             });
-            if (item.senderId !== selfRef.current?.id) {
-              const isTargeted =
-                Boolean(item.targetPeerId) || Boolean(item.targetPeerIds?.length);
-              const prefix = isTargeted ? '收到定向发送的' : '房间收到新的';
-              notify(
-                `${prefix}${item.kind === 'text' ? '纯文本' : `文件“${item.name}”`}`,
-                'info'
-              );
-            }
             break;
           }
           case 'item_updated': {
@@ -513,14 +504,9 @@ export default function App() {
             break;
           }
           case 'item_removed': {
-            const { id, reason } = rawPayload as { id: string; reason: string };
+            const { id } = rawPayload as { id: string; reason: string };
             setItems((prev) => prev.filter((x) => x.id !== id));
             forgetDeleteToken(id);
-            if (reason === 'burned') {
-              notify('文件已达下载次数上限并自动销毁', 'info');
-            } else if (reason === 'evicted') {
-              notify('暂存配额已满，系统已自动清理最早的文件', 'info');
-            }
             break;
           }
           case 'storage_updated': {
@@ -602,9 +588,6 @@ export default function App() {
                   : task
               )
             );
-            if (!hasInPageDownload) {
-              notify('零落盘直通传输已完成', 'success');
-            }
             break;
           }
           case 'pipe_rejected': {
@@ -615,7 +598,6 @@ export default function App() {
                 task.id === ev.id ? { ...task, status: 'rejected', reason: ev.reason } : task
               )
             );
-            notify(ev.reason || '对方拒绝了直通传输', 'info');
             break;
           }
           case 'pipe_closed': {
@@ -654,14 +636,10 @@ export default function App() {
     };
   }, [room, notify, startPipePush, forgetDeleteToken]);
 
-  const handleRenameSelf = useCallback(
-    (name: string) => {
-      window.localStorage.setItem(LS_NAME_KEY, name);
-      wsRef.current?.rename(name);
-      notify(`设备昵称已更新为“${name}”`, 'success');
-    },
-    [notify]
-  );
+  const handleRenameSelf = useCallback((name: string) => {
+    window.localStorage.setItem(LS_NAME_KEY, name);
+    wsRef.current?.rename(name);
+  }, []);
 
   // Uploads 1 single file copy on the server even when targeting multiple selected peers
   const enqueueTempUploads = useCallback(
@@ -670,7 +648,6 @@ export default function App() {
       targetPeers: PeerInfo[] = [],
       overrides?: {
         maxDownloads?: number;
-        successNote?: string;
         visibility?: 'public' | 'code';
         customCode?: string;
       }
@@ -737,16 +714,6 @@ export default function App() {
             if (showReceipt) {
               setCreatedPrivateItem(cleanItem);
             }
-            notify(
-              overrides?.successNote
-                ? overrides.successNote
-                : targetLabel
-                  ? `已精准发送“${item.name}”给 ${targetLabel}`
-                  : effectiveVisibility === 'code'
-                    ? `已存入私密取件柜（取件码 #${item.code}）`
-                    : `已公开投放“${item.name}”（取件码 #${item.code}）`,
-              'success'
-            );
           })
           .catch((err: Error) => {
             setUploadTasks((prev) => prev.filter((t) => t.id !== taskId));
@@ -832,7 +799,6 @@ export default function App() {
           mobileLargeFallbackCount += 1;
           enqueueTempUploads([file], mobileLargeTargets, {
             maxDownloads: mobileLargeTargets.length,
-            successNote: `大文件“${file.name}”已按阅后即焚定向投放，移动设备下载后自动删盘`,
           });
         }
         for (const peer of directTargets) {
@@ -842,7 +808,6 @@ export default function App() {
 
       if (mobileLargeFallbackCount > 0 && directPlans.length === 0) {
         setSelectedPeerIds([]);
-        notify('大文件（>200MB）发往移动设备已自动转为阅后即焚断点直传（下载后立即删盘）', 'info');
         return;
       }
 
@@ -907,14 +872,10 @@ export default function App() {
       if (createdTasks.length > 0) {
         setOutgoingPipes((prev) => [...createdTasks, ...prev]);
         setSelectedPeerIds([]);
-        if (mobileLargeFallbackCount > 0) {
-          notify('已发起零落盘直通；发往移动设备的大文件已自动转为阅后即焚断点直传', 'info');
-        } else if (createdTasks.length > 1) {
+        if (failedErrors.length > 0) {
           notify(
-            failedErrors.length > 0
-              ? `已发起 ${createdTasks.length} 项直通邀请（${failedErrors.length} 项失败）`
-              : `已发起 ${createdTasks.length} 项直通邀请`,
-            'info'
+            `部分设备未发起成功（${failedErrors.length} 项失败：${failedErrors[0].message}）`,
+            'destructive'
           );
         }
       } else if (failedErrors.length > 0) {
@@ -933,7 +894,6 @@ export default function App() {
     ) => {
       const currentSelf = selfRef.current;
       const targetIds = targetPeers.map((p) => p.id);
-      const targetLabel = summarizePeerTargets(targetPeers);
       const effectiveVisibility = targetIds.length > 0 ? undefined : opts?.visibility;
       try {
         const item = await createTextSnippet({
@@ -957,14 +917,6 @@ export default function App() {
         if (effectiveVisibility === 'code') {
           setCreatedPrivateItem(cleanItem);
         }
-        notify(
-          targetLabel
-            ? `已精准发送纯文本给 ${targetLabel}`
-            : effectiveVisibility === 'code'
-              ? `私密文本已寄存（取件码 #${item.code}）`
-              : '纯文本已公开发送到房间暂存栏',
-          'success'
-        );
       } catch (err) {
         notify((err as Error).message, 'destructive');
         throw err;
@@ -1018,7 +970,6 @@ export default function App() {
         setItems((prev) => prev.filter((x) => x.id !== item.id));
         forgetDeleteToken(item.id);
         setDeleteTarget(null);
-        notify('暂存条目已销毁', 'success');
       } catch (err) {
         notify((err as Error).message, 'destructive');
       } finally {
@@ -1104,7 +1055,6 @@ export default function App() {
                 : x
             )
           );
-          notify('零落盘直通接收完成，已触发保存', 'success');
         })
         .catch((err: Error) => {
           activePipeDownloadRef.current.delete(task.id);
@@ -1117,7 +1067,7 @@ export default function App() {
           );
         });
     },
-    [notify]
+    []
   );
 
   const handleRejectPipe = useCallback(
@@ -1156,9 +1106,8 @@ export default function App() {
       } else {
         setOutgoingPipes((prev) => prev.filter((x) => x.id !== task.id));
       }
-      notify('已取消直通传输', 'info');
     },
-    [notify, revokeSavedBlob]
+    [revokeSavedBlob]
   );
 
   // Scheme A batch multi-file accept: 1-click ZIP Store packaging or sequential original files
@@ -1272,7 +1221,6 @@ export default function App() {
             totalBytes: totalPackedBytes,
           });
           triggerBlobSave(zipUrl, zipFileName);
-          notify(`已将 ${packedCount} 个文件打包为 ZIP 并触发保存`, 'success');
         }
         return;
       }
@@ -1280,7 +1228,6 @@ export default function App() {
       // Sequential original-file mode
       const localDevice = selfRef.current?.deviceType || detectLocalDeviceType();
       const concurrency = localDevice === 'desktop' ? 2 : 1;
-      let succeededCount = 0;
 
       await runWithConcurrency(selectedTasks, concurrency, async (task) => {
         if (batchCancelledRef.current || !task.downloadUrl) return;
@@ -1289,7 +1236,6 @@ export default function App() {
 
         if (!useInPageStream) {
           triggerNativeDownload(task.downloadUrl, task.offer.fileName);
-          succeededCount += 1;
           await new Promise((r) => window.setTimeout(r, 300));
           return;
         }
@@ -1330,7 +1276,6 @@ export default function App() {
           const { blobUrl, bytesTransferred } = await handle.promise;
           activePipeDownloadRef.current.delete(task.id);
           savedBlobUrlsRef.current.set(task.id, blobUrl);
-          succeededCount += 1;
           setIncomingOffers((prev) =>
             prev.map((x) =>
               x.id === task.id
@@ -1356,12 +1301,8 @@ export default function App() {
           );
         }
       });
-
-      if (!batchCancelledRef.current && succeededCount > 0) {
-        notify(`已完成 ${succeededCount} 个文件直通保存`, 'success');
-      }
     },
-    [clearBatchZip, notify]
+    [clearBatchZip]
   );
 
   const handleRejectBatch = useCallback(
@@ -1403,9 +1344,8 @@ export default function App() {
           .filter((t) => t.status !== 'completed' && t.status !== 'rejected')
           .map((t) => cancelPipeSession(t.id, selfId))
       );
-      notify('已取消批量直通传输', 'info');
     },
-    [clearBatchZip, notify, revokeSavedBlob]
+    [clearBatchZip, revokeSavedBlob]
   );
 
   const handleDismissBatch = useCallback(
@@ -1552,21 +1492,19 @@ export default function App() {
         onClosePickup={() => setPickupItem(null)}
         onCloseCreatedPrivate={() => setCreatedPrivateItem(null)}
         onShowPrivateItemQr={openItemQr}
-        onCopyText={(content) => {
-          void copyTextSafe(content).then((ok) =>
-            notify(
-              ok ? '已复制文本内容' : '无法写入剪贴板，请手动复制',
-              ok ? 'success' : 'destructive'
-            )
-          );
+        onCopyText={async (content) => {
+          const ok = await copyTextSafe(content);
+          if (!ok) {
+            notify('无法写入剪贴板，请手动复制', 'destructive');
+          }
+          return ok;
         }}
-        onCopyCode={(code) => {
-          void copyTextSafe(code).then((ok) =>
-            notify(
-              ok ? `已复制取件码 #${code}` : '无法写入剪贴板，请手动复制',
-              ok ? 'success' : 'destructive'
-            )
-          );
+        onCopyCode={async (code) => {
+          const ok = await copyTextSafe(code);
+          if (!ok) {
+            notify('无法写入剪贴板，请手动复制', 'destructive');
+          }
+          return ok;
         }}
         onCancelDelete={() => {
           if (!deletingItem) setDeleteTarget(null);

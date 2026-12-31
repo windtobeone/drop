@@ -88,11 +88,10 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
     });
   }, [items, kindFilter, searchQuery]);
 
-  const handleCopy = async (id: string, value: string, label: string) => {
+  const handleCopy = async (id: string, value: string) => {
     const ok = await copyTextSafe(value);
     if (ok) {
       setCopiedId(id);
-      onNotify(`已复制${label}`, 'success');
       window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
     } else {
       onNotify('无法写入剪贴板，请手动选中复制', 'destructive');
@@ -315,11 +314,18 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={() => void handleCopy(`code_${item.id}`, item.code, '取件码')}
+                        onClick={() => void handleCopy(`code_${item.id}`, item.code)}
                         data-tooltip="点击复制取件码"
-                        className="hig-mono text-accent-text hover:underline bg-transparent border-0 p-0 cursor-pointer"
+                        className="hig-mono text-accent-text hover:underline bg-transparent border-0 p-0 cursor-pointer inline-flex items-center gap-1"
                       >
-                        #{item.code}
+                        {copiedId === `code_${item.id}` ? (
+                          <span className="inline-flex items-center gap-0.5 text-success-text font-sans">
+                            <Check className="w-3 h-3" />
+                            已复制
+                          </span>
+                        ) : (
+                          `#${item.code}`
+                        )}
                       </button>
                       <span className="inline-flex items-center gap-1">
                         <Clock className="w-3 h-3" />
@@ -358,7 +364,7 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                     <>
                       <button
                         type="button"
-                        onClick={() => void handleCopy(item.id, item.textContent, '文本内容')}
+                        onClick={() => void handleCopy(item.id, item.textContent)}
                         className="hig-btn"
                         data-variant="secondary"
                         data-size="sm"
@@ -368,7 +374,7 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
                         ) : (
                           <Copy className="w-3.5 h-3.5 text-accent-text" />
                         )}
-                        复制文本
+                        {copiedId === item.id ? '已复制' : '复制文本'}
                       </button>
                       {urlInText && (
                         <a

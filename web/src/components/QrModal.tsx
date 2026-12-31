@@ -70,7 +70,6 @@ export const QrModal: React.FC<QrModalProps> = ({
     const ok = await copyTextSafe(activeUrl);
     if (ok) {
       setCopied(true);
-      onNotify('已复制访问链接', 'success');
       window.setTimeout(() => setCopied(false), 1600);
     } else {
       onNotify('无法写入剪贴板，请手动复制下方链接', 'destructive');
@@ -95,7 +94,7 @@ export const QrModal: React.FC<QrModalProps> = ({
             data-size="md"
           >
             {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-            复制链接
+            {copied ? '已复制链接' : '复制链接'}
           </button>
           <button
             type="button"

@@ -341,7 +341,7 @@ stateDiagram-v2
 4. **弹窗滚动锁、焦点陷阱、零 CLS 表单与单例 Toast**：
    - 统一封装 `HigDialog`：严禁修改 `html`/`body` 的 `overflow: hidden`（保护 Sticky Header 零位移），采用 `.hig-dialog-body` `overscroll-behavior: contain` + 事件级 `wheel`/`touchmove` 拦截 + `Tab`/`Shift+Tab` 焦点陷阱 + 关闭归还焦点；初始聚焦逻辑严格仅在 `open` 切换时执行一次（绝不因父组件输入重渲染抢回焦点），且未显式指定 `initialFocusRef` 时优先聚焦 `.hig-dialog-body` 首个可交互控件而非右上角关闭按钮。
    - 表单字段统一顶部 `.hig-label` + 固定 `20px` 高度 `.hig-field-msg` 占位槽（Hint/Error 原地切换，`onBlur` 首报 + `onChange` 实时消错），报错零跳动。
-   - Toast 严格执行全局单例原地顶替（`.hig-toast-region` + `.hig-toast` + `data-updating`，最多 1 条、3000ms 自动消隐），且绝不对主题切换、Tab 切换等即时 UI 变更弹多余 Toast。
+   - Toast 严格执行**静默优先（Silent-by-Default）与全局单例原地顶替**（`.hig-toast-region` + `.hig-toast` + `data-updating`，最多 1 条、3000ms 自动消隐）：顶部 Toast 仅用于需要用户注意的**异常/失败告警**（如取件码无效、重码冲突、文件超限、网络断连、无权限销毁、剪贴板受限）；所有常规成功、改名、列表增删、直通进度完成与复制成功均**不弹顶部 Toast**（复制类操作统一在按钮原地短暂切换为 `✓ 已复制`）。
    - 所有纯图标按钮接入即时深色胶囊 `HigTooltip`（`[data-tooltip]` + `aria-label`，视口定位防裁剪）。
    - **房间暂存双可见模式（方案 A）与发送者专属销毁**：右侧投放区支持切换「房间公开共享」与「凭码私密取件」（可选填 4–8 位自定义口令，留空自动生成 6 位防混淆短码）；私密投放成功后自动弹出取件码凭证弹窗（支持一键复制取件码与查看直下二维码），且其他设备列表完全不可见；房间暂存栏仅对发送者本人渲染「销毁条目」按钮（前端持久化 `deleteToken` 并配合后端强鉴权），支持内容筛选并严格区分“初始无数据空状态”与“筛选无结果空状态（含一键清空筛选条件）”。
    - **在线设备雷达多选精准群发、双模式多文件与移动端响应式适配（方案 A）**：

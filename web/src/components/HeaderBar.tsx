@@ -90,8 +90,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     const ok = await copyTextSafe(url.toString());
     if (ok) {
       setCopiedRoom(true);
-      onNotify('已复制当前房间访问链接', 'success');
-      window.setTimeout(() => setCopiedRoom(false), 1800);
+      window.setTimeout(() => setCopiedRoom(false), 1600);
     } else {
       onNotify('无法写入剪贴板，请手动复制地址栏链接', 'destructive');
     }
@@ -231,7 +230,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                     ) : (
                       <Copy className="w-3.5 h-3.5" />
                     )}
-                    复制邀请链接
+                    {copiedRoom ? '已复制链接' : '复制邀请链接'}
                   </button>
                   {!isLobby && (
                     <button
