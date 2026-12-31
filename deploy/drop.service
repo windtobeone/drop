@@ -5,22 +5,24 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=nobody
-Group=nogroup
-WorkingDirectory=/opt/drop
-ExecStart=/opt/drop/drop
+User=drop
+Group=drop
+StateDirectory=drop
+WorkingDirectory=/var/lib/drop
+EnvironmentFile=-/etc/drop/drop.env
+ExecStart=/usr/local/bin/drop
 Restart=on-failure
 RestartSec=3
 
 Environment="DROP_ADDR=:8080"
-Environment="DROP_DATA_DIR=/var/tmp/drop"
+Environment="DROP_DATA_DIR=/var/lib/drop/tmp"
 Environment="DROP_MAX_FILE_SIZE=5GB"
 Environment="DROP_MAX_STORAGE=10GB"
 Environment="DROP_DEFAULT_TTL=30m"
 Environment="DROP_MAX_TTL=24h"
 Environment="DROP_CLEAN_ON_START=true"
 
-# 可选：启用物理机内置 HTTPS
+# 可选：启用物理机内置 HTTPS（也可配置在 /etc/drop/drop.env）
 # Environment="DROP_ADDR=:8443"
 # Environment="DROP_TLS_CERT=/etc/drop/cert.pem"
 # Environment="DROP_TLS_KEY=/etc/drop/key.pem"
@@ -31,4 +33,3 @@ LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
-

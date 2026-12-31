@@ -2,7 +2,8 @@ import React, { useEffect, useRef } from 'react';
 
 /**
  * Global viewport-pinned dark capsule Tooltip (150ms delay, never clipped by overflow containers).
- * Automatically attaches to any element with [data-tooltip].
+ * Desktop pointer-only hover + keyboard :focus-visible; prevents sticky mobile touch tooltips
+ * and orphaned tooltips on unmounted elements.
  */
 export const HigTooltip: React.FC = () => {
   const tipRef = useRef<HTMLDivElement | null>(null);
@@ -10,6 +11,9 @@ export const HigTooltip: React.FC = () => {
   useEffect(() => {
     let timer: number | null = null;
     let activeTarget: HTMLElement | null = null;
+
+    const supportsFineHover = () =>
+      window.matchMedia?.('(hover: hover) and (pointer: fine)').matches ?? false;
 
     const hide = () => {
       if (timer !== null) {
@@ -25,6 +29,10 @@ export const HigTooltip: React.FC = () => {
     };
 
     const showFor = (target: HTMLElement) => {
+      if (!target.isConnected) {
+        hide();
+        return;
+      }
       const text = target.getAttribute('data-tooltip');
       const tip = tipRef.current;
       if (!text || !tip) return;
@@ -35,6 +43,10 @@ export const HigTooltip: React.FC = () => {
       tip.setAttribute('aria-hidden', 'false');
 
       const rect = target.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        hide();
+        return;
+      }
       const tipW = tip.offsetWidth || 80;
       const tipH = tip.offsetHeight || 26;
 
@@ -56,6 +68,7 @@ export const HigTooltip: React.FC = () => {
     };
 
     const onMouseOver = (e: MouseEvent) => {
+      if (!supportsFineHover()) return;
       const el = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-tooltip]');
       if (!el) return;
       if (el === activeTarget) return;
@@ -73,15 +86,34 @@ export const HigTooltip: React.FC = () => {
 
     const onFocusIn = (e: FocusEvent) => {
       const el = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-tooltip]');
-      if (el) showFor(el);
+      if (!el) return;
+      // Show tooltip on focus only for keyboard navigation, not mobile taps or mouse clicks.
+      let isKeyboardFocus = false;
+      try {
+        isKeyboardFocus = el.matches(':focus-visible');
+      } catch {
+        isKeyboardFocus = false;
+      }
+      if (isKeyboardFocus) {
+        showFor(el);
+      }
     };
 
     const onFocusOut = () => hide();
+    const onPointerDown = () => hide();
+    const onClick = () => hide();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') hide();
+    };
 
     document.addEventListener('mouseover', onMouseOver);
     document.addEventListener('mouseout', onMouseOut);
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('focusout', onFocusOut);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('click', onClick, true);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', hide);
     window.addEventListener('scroll', hide, true);
     window.addEventListener('resize', hide);
 
@@ -91,6 +123,10 @@ export const HigTooltip: React.FC = () => {
       document.removeEventListener('mouseout', onMouseOut);
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', onFocusOut);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('click', onClick, true);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', hide);
       window.removeEventListener('scroll', hide, true);
       window.removeEventListener('resize', hide);
     };
@@ -98,4 +134,3 @@ export const HigTooltip: React.FC = () => {
 
   return <div ref={tipRef} className="hig-tooltip" role="tooltip" aria-hidden="true" />;
 };
-

@@ -116,7 +116,7 @@ curl -fsSL https://raw.githubusercontent.com/windtobeone/drop/main/scripts/insta
 脚本会自动完成以下全部工作：
 1. 自动检测 CPU 架构（`amd64` / `arm64`）；
 2. 从 GitHub Releases 下载预编译单二进制及 `SHA256SUMS` 并强制校验完整性；
-3. 原子安装至 `/usr/local/bin/drop`，创建低权限系统用户 `drop` 与临时目录 `/var/tmp/drop`；
+3. 原子安装至 `/usr/local/bin/drop`，创建低权限系统用户 `drop` 与临时目录 `/var/lib/drop/tmp`（配置 systemd `StateDirectory=drop`，避免 `PrivateTmp=true` 遮蔽 `/var/tmp`）；
 4. 仅在首次安装时生成配置 `/etc/drop/drop.env`（后续重复执行升级会保留已有配置，不覆盖你的自定义参数）；
 5. 安装并启用 `/etc/systemd/system/drop.service`，自动完成健康检查。
 
@@ -129,7 +129,7 @@ curl -fsSL https://raw.githubusercontent.com/windtobeone/drop/main/scripts/insta
 | `DROP_VERSION` | `latest` | 指定版本：`latest`（优先最新稳定 `vX.Y.Z`，尚未发版时自动回退 `edge`）、`edge`（始终跟进 `main` 最新构建）或指定 `v1.0.0` |
 | `DROP_PORT` | `8080` | 监听端口（写入 `DROP_ADDR=:<端口>`） |
 | `DROP_PUBLIC_URL` | 空 | 二维码外部访问基准地址（如 `http://10.0.0.20:8090` 或 `https://drop.example.com`） |
-| `DROP_DATA_DIR` | `/var/tmp/drop` | 临时文件目录 |
+| `DROP_DATA_DIR` | `/var/lib/drop/tmp` | 临时文件目录（避开 `/var/tmp` 以兼容 systemd `PrivateTmp=true`） |
 | `DROP_MAX_FILE_SIZE` | `5GB` | 单文件上限 |
 | `DROP_MAX_STORAGE` | `10GB` | 总暂存上限 |
 | `DROP_DEFAULT_TTL` | `30m` | 默认自动清理过期时间 |
@@ -259,5 +259,5 @@ curl -fsS http://127.0.0.1:8090/api/info
 | 手机扫码打不开或跳转到 `172.x.x.x` | 设置 `DROP_PUBLIC_URL=http://<宿主机真实局域网IP>:<端口>` 并重启服务 |
 | 经 Nginx 代理后大文件上传报 `413` 或进度卡住 | 检查 Nginx 是否配置了 `client_max_body_size 0;`、`proxy_request_buffering off;`、`proxy_buffering off;` |
 | 雷达一直显示“重连中” | 检查反向代理是否透传了 WebSocket 头 `Upgrade` 与 `Connection "upgrade"` |
-| 服务重启后旧暂存文件消失 | 属预期安全行为（`DROP_CLEAN_ON_START=true` 防止临时盘垃圾堆积）；如确需重启保留可设为 `false` |
+| 服务重启后旧暂存文件消失 | 属预期设计：Drop 暂存条目索引纯内存维护，重启后不会保留旧条目；`DROP_CLEAN_ON_START=true`（默认）会在启动时清场防止残留孤儿磁盘文件，仅在与其他目录共用挂载时才需设为 `false` |
 

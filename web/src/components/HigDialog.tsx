@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 
 export interface HigDialogProps {
@@ -16,6 +16,13 @@ export interface HigDialogProps {
   children: React.ReactNode;
 }
 
+// Module-level active dialog stack so stacked dialogs never collide on Esc/Tab/scroll locks.
+const openDialogStack: string[] = [];
+
+function isTopDialog(id: string): boolean {
+  return openDialogStack.length > 0 && openDialogStack[openDialogStack.length - 1] === id;
+}
+
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(
     container.querySelectorAll<HTMLElement>(
@@ -24,10 +31,27 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   ).filter((el) => el.offsetParent !== null);
 }
 
+function findScrollableAncestor(target: HTMLElement | null, boundary: HTMLElement): HTMLElement | null {
+  let el: HTMLElement | null = target;
+  while (el && el !== boundary) {
+    const style = window.getComputedStyle(el);
+    const overflowY = style.overflowY;
+    if (
+      (overflowY === 'auto' || overflowY === 'scroll') &&
+      el.scrollHeight > el.clientHeight + 1
+    ) {
+      return el;
+    }
+    el = el.parentElement;
+  }
+  return null;
+}
+
 /**
  * Web Admin HIG compliant modal dialog:
- * - Event-based background scroll lock (NEVER toggles overflow: hidden on html/body)
- * - Real Tab / Shift+Tab focus trap + focus return on close
+ * - Event-based background scroll lock supporting nested scrollable lists/textareas
+ * - Module-level dialog stack (only topmost dialog handles Esc, Tab trap, and scroll guard)
+ * - Real Tab / Shift+Tab focus trap with recovery when focus falls outside dialog
  * - Initial focus runs strictly once on open transition (never steals focus on typing re-renders)
  * - Left-aligned footer; supports Plan B alert-destructive initial focus on Cancel
  */
@@ -46,8 +70,10 @@ export const HigDialog: React.FC<HigDialogProps> = ({
   children,
 }) => {
   const titleId = useId();
+  const dialogId = useId();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const lastActiveRef = useRef<HTMLElement | null>(null);
+  const [stackDepth, setStackDepth] = useState(0);
 
   // Keep latest callbacks/props in refs so re-renders (e.g. typing in an input) never re-trigger initial focus.
   const onCloseRef = useRef(onClose);
@@ -58,13 +84,16 @@ export const HigDialog: React.FC<HigDialogProps> = ({
   closeOnEscRef.current = closeOnEsc;
   initialFocusRefHolder.current = initialFocusRef;
 
-  // Effect 1: Focus acquisition & restoration strictly bound to `open` transitions only.
+  // Effect 1: Register on stack + focus acquisition & restoration strictly bound to `open` transitions.
   useEffect(() => {
     if (!open) return;
 
+    openDialogStack.push(dialogId);
+    setStackDepth(openDialogStack.length - 1);
     lastActiveRef.current = document.activeElement as HTMLElement | null;
 
     const focusTimer = window.requestAnimationFrame(() => {
+      if (!isTopDialog(dialogId)) return;
       const explicitTarget = initialFocusRefHolder.current?.current;
       if (explicitTarget) {
         explicitTarget.focus();
@@ -94,17 +123,26 @@ export const HigDialog: React.FC<HigDialogProps> = ({
 
     return () => {
       window.cancelAnimationFrame(focusTimer);
-      if (lastActiveRef.current && typeof lastActiveRef.current.focus === 'function') {
+      const idx = openDialogStack.lastIndexOf(dialogId);
+      if (idx >= 0) {
+        openDialogStack.splice(idx, 1);
+      }
+      if (
+        lastActiveRef.current &&
+        lastActiveRef.current.isConnected &&
+        typeof lastActiveRef.current.focus === 'function'
+      ) {
         lastActiveRef.current.focus();
       }
     };
-  }, [open]);
+  }, [open, dialogId]);
 
-  // Effect 2: Keyboard trap (Esc / Tab) & event-based background scroll guard while open.
+  // Effect 2: Keyboard trap (Esc / Tab) & event-based background scroll guard while open (topmost only).
   useEffect(() => {
     if (!open) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!isTopDialog(dialogId)) return;
       const container = backdropRef.current;
       if (!container) return;
 
@@ -119,10 +157,15 @@ export const HigDialog: React.FC<HigDialogProps> = ({
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        const active = document.activeElement as HTMLElement | null;
+
+        if (!active || !container.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && active === last) {
           e.preventDefault();
           first.focus();
         }
@@ -140,15 +183,16 @@ export const HigDialog: React.FC<HigDialogProps> = ({
     };
 
     const guardBackgroundScroll = (e: Event) => {
+      if (!isTopDialog(dialogId)) return;
       const container = backdropRef.current;
       if (!container) return;
       const target = e.target as HTMLElement | null;
-      const scrollable = target?.closest('.hig-dialog-body, textarea') as HTMLElement | null;
-      if (!scrollable || !container.contains(scrollable)) {
+      if (!target || !container.contains(target)) {
         e.preventDefault();
         return;
       }
-      if (scrollable.scrollHeight <= scrollable.clientHeight) {
+      const scrollable = findScrollableAncestor(target, container);
+      if (!scrollable) {
         e.preventDefault();
         return;
       }
@@ -173,7 +217,7 @@ export const HigDialog: React.FC<HigDialogProps> = ({
       window.removeEventListener('wheel', guardBackgroundScroll);
       window.removeEventListener('touchmove', guardBackgroundScroll);
     };
-  }, [open]);
+  }, [open, dialogId]);
 
   if (!open) return null;
 
@@ -183,8 +227,9 @@ export const HigDialog: React.FC<HigDialogProps> = ({
       className="hig-backdrop"
       data-state="open"
       role="presentation"
+      style={{ zIndex: 50 + stackDepth * 2 }}
       onClick={(e) => {
-        if (closeOnBackdrop && e.target === e.currentTarget) {
+        if (closeOnBackdrop && e.target === e.currentTarget && isTopDialog(dialogId)) {
           onClose();
         }
       }}

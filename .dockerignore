@@ -1,12 +1,15 @@
 .git
 .gitignore
+.env
+.env.*
 bin/
 data/
 drop-tmp/
+release-dist/
 web/node_modules/
 web/dist/
-internal/web/dist/assets/
+internal/web/dist/*
+!internal/web/dist/.gitkeep
 *.log
 *.pem
 *.key
-

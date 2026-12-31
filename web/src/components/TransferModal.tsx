@@ -64,6 +64,7 @@ interface TransferModalProps {
   deleteTarget: TempItem | null;
   deletingItem: boolean;
   isMobileDevice: boolean;
+  activeIncomingSessionIds: string[] | null;
   batchMode: 'zip' | 'sequential' | null;
   batchZip: BatchZipResult | null;
   batchZipError: string | null;
@@ -103,6 +104,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   deleteTarget,
   deletingItem,
   isMobileDevice,
+  activeIncomingSessionIds,
   batchMode,
   batchZip,
   batchZipError,
@@ -138,11 +140,15 @@ export const TransferModal: React.FC<TransferModalProps> = ({
     setCopiedPrivateCode(false);
   }, [createdPrivateItem?.id]);
 
-  // Group all pending/active incoming offers from the leading sender into one dialog
+  // Once user accepts a single or batch transfer, pin activeBatch strictly to that snapshot
+  // so newly arriving offers from the same sender queue separately without deadlocking this modal.
+  const pinnedIdSet = activeIncomingSessionIds ? new Set(activeIncomingSessionIds) : null;
   const primarySenderId = incomingOffers[0]?.offer.senderId || '';
-  const activeBatch = primarySenderId
-    ? incomingOffers.filter((x) => x.offer.senderId === primarySenderId)
-    : [];
+  const activeBatch = pinnedIdSet
+    ? incomingOffers.filter((x) => pinnedIdSet.has(x.id))
+    : primarySenderId
+      ? incomingOffers.filter((x) => x.offer.senderId === primarySenderId)
+      : [];
   const otherSendersCount = Math.max(0, incomingOffers.length - activeBatch.length);
   const isBatchView = activeBatch.length > 1 || (activeBatch.length > 0 && batchMode !== null);
   const activeSingle = !isBatchView ? activeBatch[0] || null : null;
@@ -655,7 +661,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
             {/* File list */}
             <div className="max-h-60 overflow-y-auto space-y-2 pr-0.5">
-              {activeBatch.map((task) => {
+              {(batchPhase === 'select' ? waitingBatchTasks : activeBatch).map((task) => {
                 const checked = !deselectedIds.has(task.id);
                 const pct =
                   task.totalBytes > 0

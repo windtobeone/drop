@@ -16,19 +16,23 @@ import (
 )
 
 const (
-	uploadWaitTimeout = 30 * time.Second
-	pipeBufferSize    = 256 * 1024
-	progressInterval  = 250 * time.Millisecond
+	uploadWaitTimeout   = 30 * time.Second
+	streamIdleTimeout   = 60 * time.Second
+	pipeBufferSize      = 256 * 1024
+	progressInterval    = 250 * time.Millisecond
+	MaxSessions         = 256
+	MaxPendingPerSender = 32
 )
 
 var (
-	ErrNotFound      = errors.New("pipe session not found")
-	ErrForbidden     = errors.New("unauthorized pipe operation")
-	ErrInvalidState  = errors.New("pipe session is not in a valid state")
-	ErrFileTooLarge  = errors.New("file exceeds max file size")
-	ErrUploadTimeout = errors.New("timed out waiting for sender upload stream")
-	ErrCancelled     = errors.New("pipe transfer cancelled")
-	ErrSizeMismatch  = errors.New("uploaded stream size did not match declared file size")
+	ErrNotFound        = errors.New("pipe session not found")
+	ErrForbidden       = errors.New("unauthorized pipe operation")
+	ErrInvalidState    = errors.New("pipe session is not in a valid state")
+	ErrFileTooLarge    = errors.New("file exceeds max file size")
+	ErrUploadTimeout   = errors.New("timed out waiting for sender upload stream")
+	ErrCancelled       = errors.New("pipe transfer cancelled")
+	ErrSizeMismatch    = errors.New("uploaded stream size did not match declared file size")
+	ErrTooManySessions = errors.New("too many active pipe sessions")
 )
 
 // Offer represents the public metadata of a zero-disk direct pipe transfer.
@@ -167,12 +171,27 @@ func (m *Manager) CreateOffer(params CreateParams) (*CreatedOffer, error) {
 		downloadDoneCh: make(chan error, 1),
 		cancelCh:       make(chan struct{}),
 	}
+	m.mu.Lock()
+	if len(m.sessions) >= MaxSessions {
+		m.mu.Unlock()
+		return nil, ErrTooManySessions
+	}
+	pendingBySender := 0
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		if !s.finalized && s.offer.SenderID == params.SenderID && s.offer.Status == "waiting_accept" {
+			pendingBySender++
+		}
+		s.mu.Unlock()
+	}
+	if pendingBySender >= MaxPendingPerSender {
+		m.mu.Unlock()
+		return nil, ErrTooManySessions
+	}
+	m.sessions[id] = sess
 	sess.acceptTimer = time.AfterFunc(m.pipeTimeout, func() {
 		m.terminate(id, "cancelled", "等待对方确认超时")
 	})
-
-	m.mu.Lock()
-	m.sessions[id] = sess
 	m.mu.Unlock()
 
 	return &CreatedOffer{
@@ -322,6 +341,9 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 	uploadURL := "/api/pipes/" + id + "/upload?token=" + sess.uploadToken
 	sess.mu.Unlock()
 
+	// Always unblock any waiting ServeUpload if ServeDownload exits early.
+	defer sess.finishDownload(ErrCancelled)
+
 	// Refresh accept timeout for sibling pending offers between the same peers
 	// so multi-file batches do not expire while earlier files are streaming.
 	m.extendPeerWaitingOffers(snap.SenderID, snap.TargetPeerID, id)
@@ -345,6 +367,9 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 		return ctx.Err()
 	}
 
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(streamIdleTimeout))
+
 	// Sender is connected and ready to stream; write download headers now.
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", storage.ContentDispositionHeader(snap.FileName))
@@ -365,8 +390,10 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 		select {
 		case <-ctx.Done():
 			_ = pr.CloseWithError(ctx.Err())
+			_ = rc.SetWriteDeadline(time.Now())
 		case <-sess.cancelCh:
 			_ = pr.CloseWithError(ErrCancelled)
+			_ = rc.SetWriteDeadline(time.Now())
 		case <-stopWatch:
 		}
 	}()
@@ -375,11 +402,16 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 	buf := make([]byte, pipeBufferSize)
 	var transferred int64
 	lastProgress := time.Now()
+	lastDeadline := time.Now()
 	var streamErr error
 
 	for {
 		n, rerr := pr.Read(buf)
 		if n > 0 {
+			if time.Since(lastDeadline) >= 2*time.Second {
+				lastDeadline = time.Now()
+				_ = rc.SetWriteDeadline(time.Now().Add(streamIdleTimeout))
+			}
 			wn, werr := w.Write(buf[:n])
 			transferred += int64(wn)
 			if werr != nil {
@@ -447,7 +479,7 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 }
 
 // ServeUpload streams the sender's HTTP request body directly into the memory pipe.
-func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Reader) (int64, error) {
+func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Reader, rc ...*http.ResponseController) (int64, error) {
 	sess := m.getSession(id)
 	if sess == nil {
 		return 0, ErrNotFound
@@ -468,13 +500,25 @@ func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Rea
 	close(sess.uploadReadyCh)
 	sess.mu.Unlock()
 
+	var respCtrl *http.ResponseController
+	if len(rc) > 0 && rc[0] != nil {
+		respCtrl = rc[0]
+		_ = respCtrl.SetReadDeadline(time.Now().Add(streamIdleTimeout))
+	}
+
 	stopWatch := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
 			_ = pw.CloseWithError(ctx.Err())
+			if respCtrl != nil {
+				_ = respCtrl.SetReadDeadline(time.Now())
+			}
 		case <-sess.cancelCh:
 			_ = pw.CloseWithError(ErrCancelled)
+			if respCtrl != nil {
+				_ = respCtrl.SetReadDeadline(time.Now())
+			}
 		case <-stopWatch:
 		}
 	}()
@@ -482,15 +526,25 @@ func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Rea
 
 	buf := make([]byte, pipeBufferSize)
 	var written int64
+	lastDeadline := time.Now()
 	var copyErr error
 
 	for {
 		n, rerr := body.Read(buf)
 		if n > 0 {
+			if respCtrl != nil && time.Since(lastDeadline) >= 2*time.Second {
+				lastDeadline = time.Now()
+				_ = respCtrl.SetReadDeadline(time.Now().Add(streamIdleTimeout))
+			}
 			written += int64(n)
 			if m.maxFileSize > 0 && written > m.maxFileSize {
 				copyErr = ErrFileTooLarge
 				_ = pw.CloseWithError(ErrFileTooLarge)
+				break
+			}
+			if declaredSize >= 0 && written > declaredSize {
+				copyErr = ErrSizeMismatch
+				_ = pw.CloseWithError(ErrSizeMismatch)
 				break
 			}
 			if _, werr := pw.Write(buf[:n]); werr != nil {
@@ -509,7 +563,7 @@ func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Rea
 	}
 
 	if copyErr == nil {
-		if declaredSize > 0 && written != declaredSize {
+		if declaredSize >= 0 && written != declaredSize {
 			copyErr = ErrSizeMismatch
 			_ = pw.CloseWithError(ErrSizeMismatch)
 		} else {
@@ -517,7 +571,12 @@ func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Rea
 		}
 	}
 
-	downloadErr := <-sess.downloadDoneCh
+	var downloadErr error
+	select {
+	case downloadErr = <-sess.downloadDoneCh:
+	case <-ctx.Done():
+		downloadErr = ctx.Err()
+	}
 	if copyErr != nil {
 		return written, copyErr
 	}

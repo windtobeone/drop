@@ -363,12 +363,20 @@ stateDiagram-v2
 ## 10. 安全与边界防护设计
 
 1. **防路径穿越与文件名净化**：服务端永远以内部随机 ID 命名磁盘文件，不直接使用用户上传文件名作为路径；响应头 `Content-Disposition` 严格过滤控制字符、换行符与路径分隔符，并提供 RFC 5987 `filename*=UTF-8''...` 编码支持中文文件名。
-2. **安全下载头**：所有下载接口强制设置 `X-Content-Type-Options: nosniff`、`Content-Disposition: attachment`、`Cache-Control: no-store`，防止内网 HTML/SVG XSS 执行。
+2. **安全下载头、HTTP 防护头与静态资产托管**：
+   - 所有 HTTP 响应统一注入 `X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`、`X-Frame-Options: DENY` 与严格兼容 SPA 的 `Content-Security-Policy`（无外部 CDN），内置 TLS 下条件注入 `Strict-Transport-Security`；
+   - 所有下载接口强制设置 `Content-Type: application/octet-stream`、`Content-Disposition: attachment`、`Cache-Control: no-store`，防止内网 HTML/SVG XSS 执行；阅后即焚文件禁用多段 HTTP Range 绕过计数；
+   - 内嵌 SPA 静态资源启动时预计算 SHA-256 `ETag`，完整支持 `If-None-Match` → `304 Not Modified`；SPA 兜底对 `/api`、点前缀敏感路径（`/.env`、`/.git/*`、`/.gitkeep`）、缺失 `/assets/*` 及未知静态扩展名直接返回 `404`。
+3. **配额、限流与连接资源防护**：
+   - 临时文件上传支持并发配额实时分块预扣（`inFlightBytes`）与并发槽位限制（上限 16 路并发上传、全局最多 2,000 个有效文件），防并发写穿总配额与 0 字节文件刷爆 inode；
+   - 全局纯文本内存上限 `64 MiB` / `1,000` 条跨房间淘汰；Multipart 上传启用 `http.MaxBytesReader` 并限制非文件字段数（≤ 32 段 / 64 KiB）；
+   - WebSocket 连接上限（全局 500、单 IP 32）与 `rename` 频率限制；直通管道会话上限（全局 256、单发件人等待 ≤ 32）；取件码查询/下载与冲突检测接口按 IP 令牌桶限流（防 4 位自定义码暴力枚举）；
+   - 借助 `http.ResponseController` 对小 JSON 请求设置读超时、对上传与直通流设置按块刷新的空闲超时并在取消时立刻打断阻塞 I/O。
 3. **会话与直通令牌隔离 + 防跨站劫持**：
    - 每个 WebSocket 连接签发独立 256-bit `peerToken`（通过 `X-Peer-Token` 鉴权私密列表、直通发起/取消/拒绝、发件身份声明与断线复用）；每个直通会话生成独立 256-bit 随机 `uploadToken` 与 `downloadToken`，分别仅下发给发送端和接收端；
    - WebSocket 握手与状态变更 REST 请求强制 `Origin` 同源校验（支持 `DROP_PUBLIC_URL` 域名），JSON 写接口强制校验 `Content-Type: application/json`，阻断 CSWSH 与跨站伪造写请求。
 4. **纯文本防 XSS**：前端纯文本卡片全部按纯文本节点渲染，URL 自动提取仅允许 `http://` 与 `https://` 协议并附带 `rel="noopener noreferrer"`。
-5. **优雅关闭**：捕获 `SIGINT`/`SIGTERM`，平滑关闭 HTTP 服务器、终止活跃直通管道、等待请求收尾。
+5. **两阶段优雅关闭**：捕获 `SIGINT`/`SIGTERM` 后，第一阶段先断开活跃直通管道与 WebSocket 连接并取消基础上下文，第二阶段执行 `httpSrv.Shutdown` 等待在途 HTTP 请求收尾（超时强制 `Close`），第三阶段再清理临时存储，杜绝停机瞬间残留孤儿文件。
 
 ---
 

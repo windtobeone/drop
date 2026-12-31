@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,8 +29,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	drainCtx, drainCancel := context.WithCancel(context.Background())
+	defer drainCancel()
+
 	srv.StartBackground(ctx)
 	httpSrv := server.NewHTTPServer(cfg.Addr, srv.Handler())
+	httpSrv.BaseContext = func(_ net.Listener) context.Context {
+		return drainCtx
+	}
 
 	lanURLs := server.DetectLANURLs(cfg.Addr, cfg.HasTLS(), cfg.PublicURL)
 	proto := "HTTP"
@@ -66,13 +73,19 @@ func main() {
 		}
 	}
 
+	// Phase 1: Close long-lived WS & pipe connections and cancel base request contexts.
+	srv.CloseConnections()
+	drainCancel()
+
+	// Phase 2: Stop accepting new connections and wait for active HTTP handlers to exit.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	srv.Close()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("graceful shutdown warning: %v", err)
+		log.Printf("graceful shutdown warning: %v; forcing close", err)
+		_ = httpSrv.Close()
 	}
+
+	// Phase 3: Clean up temporary storage only after all HTTP handlers have drained.
+	srv.CloseStore()
 	log.Printf("Drop stopped cleanly.")
 }
-

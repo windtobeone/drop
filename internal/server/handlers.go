@@ -61,6 +61,10 @@ func requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+func setBodyReadDeadline(w http.ResponseWriter, d time.Duration) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(d))
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -82,6 +86,12 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	clientIP := clientIPFromRequest(r)
+	if !s.hub.CanAccept(clientIP) {
+		writeError(w, http.StatusServiceUnavailable, "TOO_MANY_CONNECTIONS", "当前在线连接数已达上限，请稍后再试")
+		return
+	}
+
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  4096,
 		WriteBufferSize: 4096,
@@ -99,7 +109,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	preferredPeerID := q.Get("peerId")
 	preferredPeerToken := q.Get("peerToken")
 
-	client, peers := s.hub.Register(conn, room, name, deviceType, r.UserAgent(), preferredPeerID, preferredPeerToken)
+	client, peers, regErr := s.hub.Register(conn, room, name, deviceType, r.UserAgent(), preferredPeerID, preferredPeerToken, clientIP)
+	if regErr != nil {
+		_ = conn.Close()
+		return
+	}
 	self := client.Info()
 	items := s.store.ListVisible(room, self.ID)
 	used, max := s.store.StorageUsage()
@@ -143,14 +157,20 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	maxDownloads := parseIntDefault(q.Get("maxDownloads"), 0)
 	queryFileName := q.Get("fileName")
 
-	if err := s.store.CheckCodeAvailable(customCode); err != nil {
-		if errors.Is(err, storage.ErrInvalidCode) {
-			writeError(w, http.StatusBadRequest, "INVALID_CODE", "自定义取件码需为 4–8 位字母或数字")
+	if customCode != "" {
+		if !s.codeLimiter.Allow(clientIPFromRequest(r)) {
+			writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后再试")
 			return
 		}
-		if errors.Is(err, storage.ErrCodeInUse) {
-			writeError(w, http.StatusConflict, "CODE_IN_USE", "该取件码已被占用，请更换或留空自动生成")
-			return
+		if err := s.store.CheckCodeAvailable(customCode); err != nil {
+			if errors.Is(err, storage.ErrInvalidCode) {
+				writeError(w, http.StatusBadRequest, "INVALID_CODE", "自定义取件码需为 4–8 位字母或数字")
+				return
+			}
+			if errors.Is(err, storage.ErrCodeInUse) {
+				writeError(w, http.StatusConflict, "CODE_IN_USE", "该取件码已被占用，请更换或留空自动生成")
+				return
+			}
 		}
 	}
 
@@ -179,6 +199,15 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Bound request body size (even for chunked transfer-encoding) and set rolling idle read deadline.
+	bodyLimit := s.cfg.MaxStorage
+	if s.cfg.MaxFileSize > 0 && s.cfg.MaxFileSize < bodyLimit {
+		bodyLimit = s.cfg.MaxFileSize
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, bodyLimit+2*1024*1024)
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
+
 	// Early Content-Length check for immediate feedback before streaming body.
 	if s.cfg.MaxFileSize > 0 && r.ContentLength > 0 && r.ContentLength > s.cfg.MaxFileSize+10*1024*1024 {
 		writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
@@ -200,12 +229,23 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_MULTIPART", "无效的表单上传请求")
 			return
 		}
+		const (
+			maxMetaParts = 32
+			maxMetaBytes = 64 * 1024
+		)
+		metaParts := 0
+		metaBytes := 0
 		for {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			if err != nil {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) {
+					writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
+					return
+				}
 				writeError(w, http.StatusBadRequest, "INVALID_MULTIPART", "读取上传流失败")
 				return
 			}
@@ -217,9 +257,25 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 
-			// Allow form fields sent before the file part as fallback to query params.
-			valBytes, _ := io.ReadAll(io.LimitReader(part, 4096))
+			metaParts++
+			if metaParts > maxMetaParts {
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "INVALID_MULTIPART", "表单字段数量超出上限")
+				return
+			}
+
+			// Allow form fields sent before the file part as fallback to query params (bounded strictly).
+			valBytes, rerr := io.ReadAll(io.LimitReader(part, 4096+1))
 			_ = part.Close()
+			if rerr != nil || len(valBytes) > 4096 {
+				writeError(w, http.StatusBadRequest, "INVALID_MULTIPART", "表单字段体积超出上限")
+				return
+			}
+			metaBytes += len(valBytes)
+			if metaBytes > maxMetaBytes {
+				writeError(w, http.StatusBadRequest, "INVALID_MULTIPART", "表单元数据体积超出上限")
+				return
+			}
 			val := strings.TrimSpace(string(valBytes))
 			switch formName {
 			case "room":
@@ -312,9 +368,15 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		TargetPeerNames: targetNames,
 		TTL:             ttl,
 		MaxDownloads:    maxDownloads,
+		OnProgress: func() {
+			_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
+		},
 	}, fileReader)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
 		switch {
+		case errors.As(err, &maxBytesErr):
+			writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
 		case errors.Is(err, storage.ErrInvalidCode):
 			writeError(w, http.StatusBadRequest, "INVALID_CODE", "自定义取件码需为 4–8 位字母或数字")
 		case errors.Is(err, storage.ErrCodeInUse):
@@ -341,6 +403,10 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDownloadByCode(w http.ResponseWriter, r *http.Request) {
+	if !s.codeLimiter.Allow(clientIPFromRequest(r)) {
+		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "取件码请求过于频繁，请稍后再试")
+		return
+	}
 	code := strings.TrimSpace(r.PathValue("code"))
 	item, err := s.store.GetByCode(code)
 	if err != nil {
@@ -389,8 +455,15 @@ func (s *Server) serveStoredFile(w http.ResponseWriter, r *http.Request, id stri
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 
+	// Prevent burn-after-reading bypass via multi-range requests (multipart/byteranges omits top-level Content-Range).
+	serveReq := r
+	if item.MaxDownloads > 0 && strings.Contains(r.Header.Get("Range"), ",") {
+		serveReq = r.Clone(r.Context())
+		serveReq.Header.Del("Range")
+	}
+
 	cw := &countingResponseWriter{ResponseWriter: w, status: http.StatusOK}
-	http.ServeContent(cw, r, item.Name, item.CreatedAt, f)
+	http.ServeContent(cw, serveReq, item.Name, item.CreatedAt, f)
 
 	if r.Method == http.MethodGet && cw.writeErr == nil {
 		switch cw.status {
@@ -440,6 +513,7 @@ func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 	if !requireJSONContentType(w, r) {
 		return
 	}
+	setBodyReadDeadline(w, 20*time.Second)
 	var body struct {
 		Room          string   `json:"room"`
 		SenderID      string   `json:"senderId"`
@@ -451,8 +525,19 @@ func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 		Content       string   `json:"content"`
 		TTLSeconds    int      `json:"ttlSeconds"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, storage.MaxTextSize+8192)).Decode(&body); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, storage.MaxTextSize*2+16384)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "TEXT_TOO_LARGE", "文本超过 1MB 上限")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", "请求体格式无效")
+		return
+	}
+
+	if strings.TrimSpace(body.Code) != "" && !s.codeLimiter.Allow(clientIPFromRequest(r)) {
+		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后再试")
 		return
 	}
 
@@ -520,6 +605,10 @@ func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLookupCode(w http.ResponseWriter, r *http.Request) {
+	if !s.codeLimiter.Allow(clientIPFromRequest(r)) {
+		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "取件码查询过于频繁，请稍后再试")
+		return
+	}
 	code := strings.TrimSpace(r.PathValue("code"))
 	item, err := s.store.GetByCode(code)
 	if err != nil {
@@ -537,6 +626,7 @@ func (s *Server) handleCreatePipe(w http.ResponseWriter, r *http.Request) {
 	if !requireJSONContentType(w, r) {
 		return
 	}
+	setBodyReadDeadline(w, 20*time.Second)
 	var body struct {
 		Room         string `json:"room"`
 		SenderID     string `json:"senderId"`
@@ -598,6 +688,10 @@ func (s *Server) handleCreatePipe(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件超过单文件大小上限 (%s)", humanBytes(s.cfg.MaxFileSize)))
 			return
 		}
+		if errors.Is(err, pipe.ErrTooManySessions) {
+			writeError(w, http.StatusTooManyRequests, "TOO_MANY_PIPES", "当前活跃直通会话过多，请稍后再试")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "PIPE_CREATE_FAILED", err.Error())
 		return
 	}
@@ -619,6 +713,7 @@ func (s *Server) handleRejectPipe(w http.ResponseWriter, r *http.Request) {
 	if !requireJSONContentType(w, r) {
 		return
 	}
+	setBodyReadDeadline(w, 20*time.Second)
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
 		PeerID string `json:"peerId"`
@@ -652,6 +747,7 @@ func (s *Server) handleCancelPipe(w http.ResponseWriter, r *http.Request) {
 	if !requireJSONContentType(w, r) {
 		return
 	}
+	setBodyReadDeadline(w, 20*time.Second)
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
 		PeerID string `json:"peerId"`
@@ -737,7 +833,7 @@ func (s *Server) handleUploadPipe(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 
-	written, err := s.pipes.ServeUpload(r.Context(), id, token, r.Body)
+	written, err := s.pipes.ServeUpload(r.Context(), id, token, r.Body, http.NewResponseController(w))
 	if err != nil {
 		switch {
 		case errors.Is(err, pipe.ErrNotFound):

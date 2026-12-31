@@ -18,7 +18,7 @@ SERVICE_FILE="/etc/systemd/system/drop.service"
 
 DROP_PORT="${DROP_PORT:-8080}"
 DROP_PUBLIC_URL="${DROP_PUBLIC_URL:-}"
-DROP_DATA_DIR="${DROP_DATA_DIR:-/var/tmp/drop}"
+DROP_DATA_DIR="${DROP_DATA_DIR:-/var/lib/drop/tmp}"
 DROP_MAX_FILE_SIZE="${DROP_MAX_FILE_SIZE:-5GB}"
 DROP_MAX_STORAGE="${DROP_MAX_STORAGE:-10GB}"
 DROP_DEFAULT_TTL="${DROP_DEFAULT_TTL:-30m}"
@@ -33,6 +33,24 @@ log() {
 die() {
   printf '[drop-install] ERROR: %s\n' "$*" >&2
   exit 1
+}
+
+read_env_value() {
+  key="$1"
+  file="$2"
+  [ -f "${file}" ] || return 0
+  awk -F= -v k="${key}" '
+    $0 ~ "^[[:space:]]*" k "=" {
+      val = substr($0, index($0, "=") + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+      if ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
+          (substr(val, 1, 1) == "\x27" && substr(val, length(val), 1) == "\x27")) {
+        val = substr(val, 2, length(val) - 2)
+      }
+      print val
+      exit
+    }
+  ' "${file}"
 }
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -152,8 +170,8 @@ fi
 install -m 0755 "${TMP_DIR}/${ASSET}" "${BIN_PATH}"
 
 # Prepare runtime directories & config (preserve existing drop.env on upgrade)
-mkdir -p "${ENV_DIR}" "${DROP_DATA_DIR}"
-chown -R "${RUN_USER}:${RUN_GROUP}" "${DROP_DATA_DIR}"
+mkdir -p "${ENV_DIR}"
+EFFECTIVE_DATA_DIR="${DROP_DATA_DIR}"
 
 if [ ! -f "${ENV_FILE}" ]; then
   cat > "${ENV_FILE}" << EOF
@@ -171,8 +189,15 @@ EOF
   chmod 0644 "${ENV_FILE}"
   log "已生成配置文件：${ENV_FILE}"
 else
-  log "检测到已有配置 ${ENV_FILE}，升级期间保留原配置（如需修改请编辑后重启服务）"
+  EXISTING_DIR="$(read_env_value DROP_DATA_DIR "${ENV_FILE}" || true)"
+  if [ -n "${EXISTING_DIR}" ]; then
+    EFFECTIVE_DATA_DIR="${EXISTING_DIR}"
+  fi
+  log "检测到已有配置 ${ENV_FILE}，升级期间保留原配置（数据目录：${EFFECTIVE_DATA_DIR}）"
 fi
+
+mkdir -p "${EFFECTIVE_DATA_DIR}"
+chown -R "${RUN_USER}:${RUN_GROUP}" "${EFFECTIVE_DATA_DIR}"
 
 # Install systemd service unit if systemd is available
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -186,6 +211,8 @@ Wants=network-online.target
 Type=simple
 User=${RUN_USER}
 Group=${RUN_GROUP}
+StateDirectory=drop
+WorkingDirectory=/var/lib/drop
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${BIN_PATH}
 Restart=on-failure
@@ -202,28 +229,47 @@ EOF
   systemctl enable drop >/dev/null 2>&1 || true
   systemctl restart drop
 
-  # Verify health endpoint briefly
-  CHECK_PORT="$(awk -F= '/^DROP_ADDR=/{ sub(/^.*:/, "", $2); print $2; exit }' "${ENV_FILE}" || true)"
+  # Verify health endpoint briefly (supports quoted env values, custom bind host, TLS, and curl/wget)
+  RAW_ADDR="$(read_env_value DROP_ADDR "${ENV_FILE}" || true)"
+  RAW_ADDR="${RAW_ADDR:-:${DROP_PORT}}"
+  CHECK_PORT="${RAW_ADDR##*:}"
   CHECK_PORT="${CHECK_PORT:-${DROP_PORT}}"
-  CHECK_TLS="$(awk -F= '/^DROP_TLS_CERT=/{ print $2; exit }' "${ENV_FILE}" || true)"
+  BIND_HOST="${RAW_ADDR%:*}"
+  if [ -z "${BIND_HOST}" ] || [ "${BIND_HOST}" = "0.0.0.0" ] || [ "${BIND_HOST}" = "[::]" ] || [ "${BIND_HOST}" = "::" ]; then
+    CHECK_HOST="127.0.0.1"
+  else
+    CHECK_HOST="${BIND_HOST}"
+  fi
+
+  CHECK_CERT="$(read_env_value DROP_TLS_CERT "${ENV_FILE}" || true)"
+  CHECK_KEY="$(read_env_value DROP_TLS_KEY "${ENV_FILE}" || true)"
   SCHEME="http"
-  [ -n "${CHECK_TLS}" ] && SCHEME="https"
+  if [ -n "${CHECK_CERT}" ] && [ -n "${CHECK_KEY}" ]; then
+    SCHEME="https"
+  fi
+  HEALTH_URL="${SCHEME}://${CHECK_HOST}:${CHECK_PORT}/api/health"
 
   OK=0
   for _ in 1 2 3 4 5; do
-    if command -v curl >/dev/null 2>&1 && curl -fsSk "${SCHEME}://127.0.0.1:${CHECK_PORT}/api/health" >/dev/null 2>&1; then
-      OK=1
-      break
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSk "${HEALTH_URL}" >/dev/null 2>&1; then
+        OK=1
+        break
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -qO- --no-check-certificate "${HEALTH_URL}" >/dev/null 2>&1; then
+        OK=1
+        break
+      fi
     fi
     sleep 1
   done
 
   if [ "${OK}" -eq 1 ]; then
-    log "Drop 启动成功并已通过健康检查 (${SCHEME}://127.0.0.1:${CHECK_PORT}/api/health)"
+    log "Drop 启动成功并已通过健康检查 (${HEALTH_URL})"
   else
     log "Drop 服务已启动，请运行 'systemctl status drop' 或 'journalctl -u drop -n 30' 确认监听状态"
   fi
 else
   log "未检测到 systemd，二进制已安装至 ${BIN_PATH}，可直接执行：${BIN_PATH} -addr :${DROP_PORT}"
 fi
-

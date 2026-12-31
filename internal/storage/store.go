@@ -19,10 +19,14 @@ import (
 )
 
 const (
-	MaxTextSize       = 1 << 20 // 1 MiB per text message
-	MaxTextsPerRoom   = 100
-	shortCodeAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-	shortCodeLength   = 6
+	MaxTextSize          = 1 << 20  // 1 MiB per text message
+	MaxTextsPerRoom      = 100
+	MaxTotalTexts        = 1000
+	MaxTotalTextBytes    = 64 << 20 // 64 MiB global text RAM cap
+	MaxTotalFiles        = 2000
+	MaxConcurrentUploads = 16
+	shortCodeAlphabet    = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+	shortCodeLength      = 6
 
 	VisibilityPublic   = "public"
 	VisibilityCode     = "code"
@@ -117,6 +121,7 @@ type SaveFileParams struct {
 	TargetPeerNames []string
 	TTL             time.Duration
 	MaxDownloads    int
+	OnProgress      func()
 }
 
 // SaveTextParams contains metadata for saving an in-memory text snippet.
@@ -156,11 +161,14 @@ type Store struct {
 	defaultTTL  time.Duration
 	maxTTL      time.Duration
 	callbacks   Callbacks
+	uploadSem   chan struct{}
 
-	mu          sync.Mutex
-	entries     map[string]*storedEntry // id -> entry (includes deleting entries with active downloads)
-	byCode      map[string]string       // UPPERCASE code -> id (only active visible entries)
-	usedStorage int64
+	mu            sync.Mutex
+	entries       map[string]*storedEntry // id -> entry (includes deleting entries with active downloads)
+	byCode        map[string]string       // UPPERCASE code -> id (only active visible entries)
+	usedStorage   int64
+	inFlightBytes int64
+	usedTextBytes int64
 }
 
 // NewStore prepares the temporary directory and initializes the Store.
@@ -185,6 +193,7 @@ func NewStore(dataDir string, maxFileSize, maxStorage int64, defaultTTL, maxTTL 
 		defaultTTL:  defaultTTL,
 		maxTTL:      maxTTL,
 		callbacks:   cb,
+		uploadSem:   make(chan struct{}, MaxConcurrentUploads),
 		entries:     make(map[string]*storedEntry),
 		byCode:      make(map[string]string),
 	}, nil
@@ -239,11 +248,63 @@ func (s *Store) CheckCodeAvailable(raw string) error {
 	return nil
 }
 
-// SaveFile streams reader directly to disk, enforcing single-file and total-storage quotas.
+// reserveInFlight reserves delta bytes against maxStorage across all committed and
+// concurrent in-flight uploads, purging expired items and physically unlinking evicted
+// files before returning so actual disk consumption never spikes above maxStorage.
+func (s *Store) reserveInFlight(delta int64) error {
+	if delta <= 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+
+	s.mu.Lock()
+	if delta > s.maxStorage {
+		s.mu.Unlock()
+		return ErrStorageFull
+	}
+
+	var toRemoveFiles []string
+	var removedEvents []removedEvent
+
+	expFiles, expEvents := s.purgeExpiredLocked(now)
+	toRemoveFiles = append(toRemoveFiles, expFiles...)
+	removedEvents = append(removedEvents, expEvents...)
+
+	if s.usedStorage+s.inFlightBytes+delta > s.maxStorage {
+		evFiles, evEvents, ok := s.evictForSpaceLocked(s.inFlightBytes + delta)
+		toRemoveFiles = append(toRemoveFiles, evFiles...)
+		removedEvents = append(removedEvents, evEvents...)
+		if !ok {
+			used, max := s.usedStorage, s.maxStorage
+			s.mu.Unlock()
+			s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, len(toRemoveFiles) > 0)
+			return ErrStorageFull
+		}
+	}
+
+	s.inFlightBytes += delta
+	used, max := s.usedStorage, s.maxStorage
+	s.mu.Unlock()
+
+	if len(toRemoveFiles) > 0 || len(removedEvents) > 0 {
+		s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, len(toRemoveFiles) > 0)
+	}
+	return nil
+}
+
+// SaveFile streams reader directly to disk, enforcing single-file and total-storage quotas
+// concurrently across in-flight uploads so peak disk usage stays bounded by maxStorage.
 func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.Reader) (*TempItem, error) {
 	customCode, err := SanitizeCustomCode(params.CustomCode)
 	if err != nil {
 		return nil, err
+	}
+
+	select {
+	case s.uploadSem <- struct{}{}:
+		defer func() { <-s.uploadSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 
 	id := generateID("f_")
@@ -255,11 +316,20 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 		return nil, fmt.Errorf("create temp file: %w", err)
 	}
 
+	var reserved int64
 	cleanupPart := true
 	defer func() {
 		if cleanupPart {
 			_ = f.Close()
 			_ = os.Remove(partPath)
+		}
+		if reserved > 0 {
+			s.mu.Lock()
+			s.inFlightBytes -= reserved
+			if s.inFlightBytes < 0 {
+				s.inFlightBytes = 0
+			}
+			s.mu.Unlock()
 		}
 	}()
 
@@ -269,16 +339,43 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 		readCap = s.maxFileSize
 	}
 
-	written, exceededLimit, err := copyWithContextAndLimit(ctx, f, reader, readCap)
-	if err != nil {
-		return nil, err
-	}
-	if exceededLimit {
-		if s.maxFileSize > 0 && written > s.maxFileSize {
-			return nil, ErrFileTooLarge
+	buf := make([]byte, 64*1024)
+	var written int64
+	lastRefresh := time.Now()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		return nil, ErrStorageFull
+		n, rerr := reader.Read(buf)
+		if n > 0 {
+			chunk := int64(n)
+			if readCap > 0 && written+chunk > readCap {
+				if s.maxFileSize > 0 && written+chunk > s.maxFileSize {
+					return nil, ErrFileTooLarge
+				}
+				return nil, ErrStorageFull
+			}
+			if err := s.reserveInFlight(chunk); err != nil {
+				return nil, err
+			}
+			reserved += chunk
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return nil, werr
+			}
+			written += chunk
+			if params.OnProgress != nil && time.Since(lastRefresh) >= 2*time.Second {
+				lastRefresh = time.Now()
+				params.OnProgress()
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
 	}
+
 	if s.maxFileSize > 0 && written > s.maxFileSize {
 		return nil, ErrFileTooLarge
 	}
@@ -308,21 +405,19 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 		return nil, ErrStorageFull
 	}
 
-	// First purge expired items, then evict oldest inactive files if needed.
 	expFiles, expEvents := s.purgeExpiredLocked(now)
 	toRemoveFiles = append(toRemoveFiles, expFiles...)
 	removedEvents = append(removedEvents, expEvents...)
 
-	if s.usedStorage+written > s.maxStorage {
-		evFiles, evEvents, ok := s.evictForSpaceLocked(written)
-		toRemoveFiles = append(toRemoveFiles, evFiles...)
-		removedEvents = append(removedEvents, evEvents...)
-		if !ok {
-			used, max := s.usedStorage, s.maxStorage
-			s.mu.Unlock()
-			s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, len(toRemoveFiles) > 0)
-			return nil, ErrStorageFull
-		}
+	// Enforce global file count cap to prevent zero-byte/tiny file inode & RAM exhaustion.
+	evCountFiles, evCountEvents, okCount := s.enforceMaxFilesLocked(MaxTotalFiles - 1)
+	toRemoveFiles = append(toRemoveFiles, evCountFiles...)
+	removedEvents = append(removedEvents, evCountEvents...)
+	if !okCount {
+		used, max := s.usedStorage, s.maxStorage
+		s.mu.Unlock()
+		s.finishDiskAndEvents(toRemoveFiles, removedEvents, used, max, len(toRemoveFiles) > 0)
+		return nil, ErrStorageFull
 	}
 
 	if customCode != "" {
@@ -381,6 +476,11 @@ func (s *Store) SaveFile(ctx context.Context, params SaveFileParams, reader io.R
 		deleteToken: deleteToken,
 	}
 	s.byCode[code] = id
+	s.inFlightBytes -= reserved
+	if s.inFlightBytes < 0 {
+		s.inFlightBytes = 0
+	}
+	reserved = 0
 	s.usedStorage += written
 	used, max := s.usedStorage, s.maxStorage
 	s.mu.Unlock()
@@ -407,6 +507,7 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 	now := time.Now().UTC()
 	ttl := s.clampTTL(params.TTL)
 	id := generateID("t_")
+	textBytes := int64(len(params.Content))
 
 	preview := summarizeTextTitle(params.Content)
 
@@ -427,9 +528,11 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 		}
 	}
 
-	// Bound per-room in-memory text count to prevent unbounded RAM growth.
+	// Bound both per-room and global in-memory text count & bytes to prevent cross-room OOM.
 	evTextEvents := s.enforceRoomTextLimitLocked(params.Room, MaxTextsPerRoom-1)
 	removedEvents = append(removedEvents, evTextEvents...)
+	evGlobalEvents := s.enforceGlobalTextBudgetLocked(MaxTotalTexts-1, MaxTotalTextBytes-textBytes)
+	removedEvents = append(removedEvents, evGlobalEvents...)
 
 	targetIDs := normalizePeerIDList(params.TargetPeerID, params.TargetPeerIDs)
 	primaryTarget := ""
@@ -451,7 +554,7 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 		Kind:            "text",
 		Name:            preview,
 		MimeType:        "text/plain; charset=utf-8",
-		Size:            int64(len(params.Content)),
+		Size:            textBytes,
 		TextContent:     params.Content,
 		SenderID:        params.SenderID,
 		SenderName:      params.SenderName,
@@ -467,6 +570,7 @@ func (s *Store) SaveText(params SaveTextParams) (*TempItem, error) {
 		deleteToken: deleteToken,
 	}
 	s.byCode[code] = id
+	s.usedTextBytes += textBytes
 	used, max := s.usedStorage, s.maxStorage
 	s.mu.Unlock()
 
@@ -776,6 +880,8 @@ func (s *Store) Close() {
 	s.entries = make(map[string]*storedEntry)
 	s.byCode = make(map[string]string)
 	s.usedStorage = 0
+	s.inFlightBytes = 0
+	s.usedTextBytes = 0
 	s.mu.Unlock()
 
 	for _, p := range paths {
@@ -875,6 +981,76 @@ func (s *Store) enforceRoomTextLimitLocked(room string, keep int) []removedEvent
 	return events
 }
 
+func (s *Store) enforceMaxFilesLocked(keep int) ([]string, []removedEvent, bool) {
+	active := make([]*storedEntry, 0)
+	for _, e := range s.entries {
+		if e.deleted || e.item.Kind != "file" {
+			continue
+		}
+		active = append(active, e)
+	}
+	if len(active) <= keep {
+		return nil, nil, true
+	}
+	candidates := make([]*storedEntry, 0, len(active))
+	for _, e := range active {
+		if e.activeDownloads == 0 {
+			candidates = append(candidates, e)
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].item.CreatedAt.Before(candidates[j].item.CreatedAt)
+	})
+
+	toDrop := len(active) - keep
+	var files []string
+	var events []removedEvent
+	dropped := 0
+	for _, e := range candidates {
+		if dropped >= toDrop {
+			break
+		}
+		file, ev := s.markDeletedLocked(e, "evicted")
+		if file != "" {
+			files = append(files, file)
+		}
+		if ev != nil {
+			events = append(events, *ev)
+		}
+		dropped++
+	}
+	return files, events, len(active)-dropped <= keep
+}
+
+func (s *Store) enforceGlobalTextBudgetLocked(maxCount int, maxBytes int64) []removedEvent {
+	texts := make([]*storedEntry, 0)
+	for _, e := range s.entries {
+		if e.deleted || e.item.Kind != "text" {
+			continue
+		}
+		texts = append(texts, e)
+	}
+	if len(texts) <= maxCount && s.usedTextBytes <= maxBytes {
+		return nil
+	}
+	sort.Slice(texts, func(i, j int) bool {
+		return texts[i].item.CreatedAt.Before(texts[j].item.CreatedAt)
+	})
+	var events []removedEvent
+	remaining := len(texts)
+	for _, e := range texts {
+		if remaining <= maxCount && s.usedTextBytes <= maxBytes {
+			break
+		}
+		_, ev := s.markDeletedLocked(e, "evicted")
+		if ev != nil {
+			events = append(events, *ev)
+		}
+		remaining--
+	}
+	return events
+}
+
 func (s *Store) markDeletedLocked(e *storedEntry, reason string) (string, *removedEvent) {
 	if e.deleted {
 		return "", nil
@@ -884,6 +1060,10 @@ func (s *Store) markDeletedLocked(e *storedEntry, reason string) (string, *remov
 	ev := &removedEvent{item: e.item, reason: reason}
 
 	if e.item.Kind != "file" {
+		s.usedTextBytes -= e.item.Size
+		if s.usedTextBytes < 0 {
+			s.usedTextBytes = 0
+		}
 		delete(s.entries, e.item.ID)
 		return "", ev
 	}
@@ -923,32 +1103,6 @@ func (s *Store) generateUniqueCodeLocked() string {
 		}
 	}
 	return randomShortCode(shortCodeLength + 2)
-}
-
-func copyWithContextAndLimit(ctx context.Context, dst io.Writer, src io.Reader, limit int64) (int64, bool, error) {
-	buf := make([]byte, 64*1024)
-	var total int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return total, false, err
-		}
-		n, rerr := src.Read(buf)
-		if n > 0 {
-			total += int64(n)
-			if limit > 0 && total > limit {
-				return total, true, nil
-			}
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return total, false, werr
-			}
-		}
-		if rerr == io.EOF {
-			return total, false, nil
-		}
-		if rerr != nil {
-			return total, false, rerr
-		}
-	}
 }
 
 func cleanDirContents(dir string) error {

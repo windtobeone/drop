@@ -28,7 +28,7 @@ services:
       # DROP_TLS_KEY: "/certs/key.pem"
     volumes:
       - drop_tmp:/data/tmp
-      # 若需绑定宿主机目录，请确保目录可由容器用户 (100:101) 写入：
+      # 若需绑定宿主机目录，请确保目录可由容器用户 (1000:1000) 写入；挂载私钥证书时请确保容器用户可读：
       # - ./drop-tmp:/data/tmp
       # - ./certs:/certs:ro
     # 如果宿主机内存充裕，希望临时暂存文件也完全不写物理硬盘，可将上面的 volumes 注释掉并取消下方 tmpfs 注释：

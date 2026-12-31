@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Copy,
@@ -47,6 +48,35 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   const [roomInput, setRoomInput] = useState('');
   const [roomError, setRoomError] = useState('');
   const [copiedRoom, setCopiedRoom] = useState(false);
+  const roomTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const roomPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  // Close room popover reliably on outside click or Escape (immune to header transform containing block).
+  useEffect(() => {
+    if (!roomMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (roomTriggerRef.current?.contains(target) || roomPopoverRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setRoomMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setRoomMenuOpen(false);
+        roomTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [roomMenuOpen]);
 
   const isLobby = room === defaultRoom;
   const usagePct =
@@ -139,6 +169,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         {/* Center Room Switcher */}
         <div className="relative min-w-0 shrink">
           <button
+            ref={roomTriggerRef}
             type="button"
             onClick={() => {
               setRoomMenuOpen((v) => !v);
@@ -155,13 +186,14 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             </span>
           </button>
 
-          {roomMenuOpen && (
-            <>
+          {roomMenuOpen &&
+            createPortal(
               <div
-                className="fixed inset-0 z-40"
-                onClick={() => setRoomMenuOpen(false)}
-              />
-              <div className="absolute right-0 sm:left-1/2 sm:-translate-x-1/2 mt-2 w-80 z-50 drop-popover p-4 animate-float-in">
+                ref={roomPopoverRef}
+                role="dialog"
+                aria-label="房间与隔离切换"
+                className="fixed top-[64px] left-3 right-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:w-80 z-50 drop-popover p-4 animate-float-in"
+              >
                 <div className="mb-3">
                   <div className="hig-card-title">房间与隔离切换</div>
                   <div className="hig-caption mt-0.5">
@@ -247,9 +279,9 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                     </button>
                   )}
                 </div>
-              </div>
-            </>
-          )}
+              </div>,
+              document.body
+            )}
         </div>
 
         {/* Right Quick Actions */}

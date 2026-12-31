@@ -3,6 +3,7 @@ package hub
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -12,13 +13,19 @@ import (
 )
 
 const (
-	writeWait          = 10 * time.Second
-	pongWait           = 60 * time.Second
-	pingPeriod         = 25 * time.Second
-	maxMessageSize     = 16 * 1024
-	reconnectGraceTTL  = 5 * time.Minute
-	maxDisconnectedCap = 2048
+	writeWait           = 10 * time.Second
+	pongWait            = 60 * time.Second
+	pingPeriod          = 25 * time.Second
+	maxMessageSize      = 16 * 1024
+	reconnectGraceTTL   = 5 * time.Minute
+	maxDisconnectedCap  = 2048
+	MaxConnections      = 500
+	MaxConnectionsPerIP = 32
+	renameLimitWindow   = 10 * time.Second
+	renameLimitMax      = 5
 )
+
+var ErrTooManyConnections = errors.New("too many active websocket connections")
 
 // PeerInfo matches the API contract for an online peer.
 type PeerInfo struct {
@@ -44,6 +51,10 @@ type Client struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	peerToken string
+	clientIP  string
+
+	renameWindowStart time.Time
+	renameCount       int
 
 	mu   sync.RWMutex
 	info PeerInfo
@@ -126,6 +137,16 @@ func (c *Client) readPump() {
 			_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
 			c.hub.sendRaw(c, "pong", map[string]any{})
 		case "rename":
+			now := time.Now()
+			if now.Sub(c.renameWindowStart) >= renameLimitWindow {
+				c.renameWindowStart = now
+				c.renameCount = 0
+			}
+			if c.renameCount >= renameLimitMax {
+				continue
+			}
+			c.renameCount++
+
 			var body struct {
 				DisplayName string `json:"displayName"`
 			}
@@ -182,6 +203,7 @@ type Hub struct {
 	mu           sync.RWMutex
 	rooms        map[string]map[string]*Client
 	peers        map[string]*Client
+	ipCounts     map[string]int
 	disconnected map[string]disconnectedPeer
 	onDisconnect func(peer PeerInfo)
 	onRename     func(peer PeerInfo)
@@ -192,8 +214,22 @@ func NewHub() *Hub {
 	return &Hub{
 		rooms:        make(map[string]map[string]*Client),
 		peers:        make(map[string]*Client),
+		ipCounts:     make(map[string]int),
 		disconnected: make(map[string]disconnectedPeer),
 	}
+}
+
+// CanAccept reports whether a new WebSocket connection from clientIP is within global & per-IP limits.
+func (h *Hub) CanAccept(clientIP string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if len(h.peers) >= MaxConnections {
+		return false
+	}
+	if clientIP != "" && h.ipCounts[clientIP] >= MaxConnectionsPerIP {
+		return false
+	}
+	return true
 }
 
 // SetOnDisconnect registers a callback fired when a peer disconnects.
@@ -238,8 +274,8 @@ func (h *Hub) VerifyPeerToken(peerID, token string) bool {
 // a valid matching preferredPeerToken from a recent disconnect (prevents identity hijack).
 func (h *Hub) Register(
 	conn *websocket.Conn,
-	room, desiredName, deviceType, userAgent, preferredPeerID, preferredPeerToken string,
-) (*Client, []PeerInfo) {
+	room, desiredName, deviceType, userAgent, preferredPeerID, preferredPeerToken, clientIP string,
+) (*Client, []PeerInfo, error) {
 	normRoom := NormalizeRoom(room)
 	dtype, dlabel := ParseDeviceFromUA(userAgent, deviceType)
 	cleanName := SanitizeDisplayName(desiredName)
@@ -248,6 +284,10 @@ func (h *Hub) Register(
 	now := time.Now().UTC()
 
 	h.mu.Lock()
+	if len(h.peers) >= MaxConnections || (clientIP != "" && h.ipCounts[clientIP] >= MaxConnectionsPerIP) {
+		h.mu.Unlock()
+		return nil, nil, ErrTooManyConnections
+	}
 	h.pruneDisconnectedLocked(now)
 
 	roomMap, ok := h.rooms[normRoom]
@@ -302,11 +342,15 @@ func (h *Hub) Register(
 		send:      make(chan []byte, 64),
 		done:      make(chan struct{}),
 		peerToken: peerToken,
+		clientIP:  clientIP,
 		info:      info,
 	}
 
 	roomMap[info.ID] = client
 	h.peers[info.ID] = client
+	if clientIP != "" {
+		h.ipCounts[clientIP]++
+	}
 
 	peers := make([]PeerInfo, 0, len(roomMap))
 	for _, c := range roomMap {
@@ -319,7 +363,7 @@ func (h *Hub) Register(
 	})
 
 	h.BroadcastRoom(normRoom, "peer_joined", info, info.ID)
-	return client, peers
+	return client, peers, nil
 }
 
 func (h *Hub) pruneDisconnectedLocked(now time.Time) {
@@ -358,6 +402,13 @@ func (h *Hub) Unregister(client *Client) {
 		return
 	}
 	delete(h.peers, info.ID)
+	if client.clientIP != "" {
+		if h.ipCounts[client.clientIP] <= 1 {
+			delete(h.ipCounts, client.clientIP)
+		} else {
+			h.ipCounts[client.clientIP]--
+		}
+	}
 	if roomMap, ok := h.rooms[info.Room]; ok {
 		if roomMap[info.ID] == client {
 			delete(roomMap, info.ID)
