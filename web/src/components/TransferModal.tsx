@@ -36,6 +36,8 @@ interface TransferModalProps {
   onCancelBatch: (tasks: ActivePipeTask[]) => void;
   onDismissBatch: (taskIds: string[]) => void;
   onDismissOutgoing: (pipeId: string) => void;
+  onClearFinishedOutgoing: () => void;
+  onDockHoverChange: (hovered: boolean) => void;
   onCloseTextModal: () => void;
   onSubmitPeersText: (peers: PeerInfo[], content: string) => Promise<void>;
   onClosePickup: () => void;
@@ -73,6 +75,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   onCancelBatch,
   onDismissBatch,
   onDismissOutgoing,
+  onClearFinishedOutgoing,
+  onDockHoverChange,
   onCloseTextModal,
   onSubmitPeersText,
   onClosePickup,
@@ -460,6 +464,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
         hasFloatingBatchBar={hasFloatingBatchBar}
         onCancelPipe={onCancelPipe}
         onDismissOutgoing={onDismissOutgoing}
+        onClearFinishedOutgoing={onClearFinishedOutgoing}
+        onDockHoverChange={onDockHoverChange}
       />
     </>
   );

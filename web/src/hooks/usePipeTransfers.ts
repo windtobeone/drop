@@ -74,12 +74,14 @@ export function usePipeTransfers({
   const [batchMode, setBatchMode] = useState<'zip' | 'sequential' | null>(null);
   const [batchZip, setBatchZip] = useState<BatchZipResult | null>(null);
   const [batchZipError, setBatchZipError] = useState<string | null>(null);
+  const [dockHovered, setDockHovered] = useState(false);
 
   const pendingPipeFilesRef = useRef<Map<string, File>>(new Map());
   const earlyPipeReadyRef = useRef<Map<string, string>>(new Map());
   const activePipeUploadRef = useRef<Map<string, PipeUploadHandle>>(new Map());
   const activePipeDownloadRef = useRef<Map<string, { abort: () => void }>>(new Map());
   const savedBlobUrlsRef = useRef<Map<string, string>>(new Map());
+  const outgoingDismissTimersRef = useRef<Map<string, number>>(new Map());
   const batchZipUrlRef = useRef<string | null>(null);
   const batchCancelledRef = useRef<boolean>(false);
 
@@ -104,6 +106,7 @@ export function usePipeTransfers({
     const downloads = activePipeDownloadRef.current;
     const uploads = activePipeUploadRef.current;
     const blobs = savedBlobUrlsRef.current;
+    const dismissTimers = outgoingDismissTimersRef.current;
     return () => {
       batchCancelledRef.current = true;
       downloads.forEach((h) => h.abort());
@@ -112,12 +115,50 @@ export function usePipeTransfers({
       uploads.clear();
       blobs.forEach((url) => URL.revokeObjectURL(url));
       blobs.clear();
+      dismissTimers.forEach((t) => window.clearTimeout(t));
+      dismissTimers.clear();
       if (batchZipUrlRef.current) {
         URL.revokeObjectURL(batchZipUrlRef.current);
         batchZipUrlRef.current = null;
       }
     };
   }, []);
+
+  // Auto-dismiss completed (4s) and rejected/cancelled (6s) outgoing pipe cards unless hovered.
+  useEffect(() => {
+    const timers = outgoingDismissTimersRef.current;
+    if (dockHovered) {
+      timers.forEach((t) => window.clearTimeout(t));
+      timers.clear();
+      return;
+    }
+
+    const activeIds = new Set(outgoingPipes.map((t) => t.id));
+    timers.forEach((timerId, pipeId) => {
+      if (!activeIds.has(pipeId)) {
+        window.clearTimeout(timerId);
+        timers.delete(pipeId);
+      }
+    });
+
+    for (const task of outgoingPipes) {
+      if (timers.has(task.id)) continue;
+      let delayMs = 0;
+      if (task.status === 'completed') {
+        delayMs = 4000;
+      } else if (task.status === 'rejected' || task.status === 'cancelled') {
+        delayMs = 6000;
+      }
+      if (delayMs > 0) {
+        const pipeId = task.id;
+        const timerId = window.setTimeout(() => {
+          timers.delete(pipeId);
+          setOutgoingPipes((prev) => prev.filter((x) => x.id !== pipeId));
+        }, delayMs);
+        timers.set(pipeId, timerId);
+      }
+    }
+  }, [outgoingPipes, dockHovered]);
 
   const startPipePush = useCallback((pipeId: string, uploadUrl: string) => {
     executePipeUploadPush({
@@ -279,6 +320,8 @@ export function usePipeTransfers({
     earlyPipeReadyRef.current.clear();
     savedBlobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
     savedBlobUrlsRef.current.clear();
+    outgoingDismissTimersRef.current.forEach((t) => window.clearTimeout(t));
+    outgoingDismissTimersRef.current.clear();
     clearBatchZip();
     setIncomingOffers([]);
     setActiveIncomingSessionIds(null);
@@ -677,7 +720,32 @@ export function usePipeTransfers({
   );
 
   const handleDismissOutgoing = useCallback((pipeId: string) => {
+    const timer = outgoingDismissTimersRef.current.get(pipeId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      outgoingDismissTimersRef.current.delete(pipeId);
+    }
     setOutgoingPipes((prev) => prev.filter((x) => x.id !== pipeId));
+  }, []);
+
+  const handleClearFinishedOutgoing = useCallback(() => {
+    setOutgoingPipes((prev) =>
+      prev.filter((task) => {
+        const isTerminal =
+          task.status === 'completed' ||
+          task.status === 'rejected' ||
+          task.status === 'cancelled' ||
+          task.status === 'failed';
+        if (isTerminal) {
+          const timer = outgoingDismissTimersRef.current.get(task.id);
+          if (timer !== undefined) {
+            window.clearTimeout(timer);
+            outgoingDismissTimersRef.current.delete(task.id);
+          }
+        }
+        return !isTerminal;
+      })
+    );
   }, []);
 
   return {
@@ -701,5 +769,7 @@ export function usePipeTransfers({
     handleCancelBatch,
     handleDismissBatch,
     handleDismissOutgoing,
+    handleClearFinishedOutgoing,
+    setDockHovered,
   };
 }

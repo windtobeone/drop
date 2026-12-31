@@ -311,6 +311,8 @@ export default function App() {
         onCancelBatch={(tasks) => void pipeTransfers.handleCancelBatch(tasks)}
         onDismissBatch={pipeTransfers.handleDismissBatch}
         onDismissOutgoing={pipeTransfers.handleDismissOutgoing}
+        onClearFinishedOutgoing={pipeTransfers.handleClearFinishedOutgoing}
+        onDockHoverChange={pipeTransfers.setDockHovered}
         onCloseTextModal={() => setTextTargetPeers([])}
         onSubmitPeersText={(targets, content) => tempTransfers.handleSendText(content, targets)}
         onClosePickup={() => tempTransfers.setPickupItem(null)}

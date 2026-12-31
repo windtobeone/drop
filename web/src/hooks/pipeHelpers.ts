@@ -4,7 +4,6 @@ import type { ActivePipeTask, BatchZipResult } from '../types/transfer';
 import {
   MOBILE_PIPE_MAX_BYTES,
   streamPipeChunks,
-  streamPipeDownload,
   streamPipeUpload,
   triggerBlobSave,
   triggerNativeDownload,
@@ -242,30 +241,39 @@ export async function executeBatchSequentialDownload(params: {
     setIncomingOffers,
   } = params;
 
-  const concurrency = localDevice === 'desktop' ? 2 : 1;
-  await runWithConcurrency(selectedTasks, concurrency, async (task) => {
-    if (batchCancelledRef.current || !task.downloadUrl) return;
+  const inPageTasks: ActivePipeTask[] = [];
+  const nativeLargeTasks: ActivePipeTask[] = [];
+
+  for (const task of selectedTasks) {
     const useInPageStream =
       localDevice !== 'desktop' || task.offer.fileSize <= MOBILE_PIPE_MAX_BYTES;
-
-    if (!useInPageStream) {
-      triggerNativeDownload(task.downloadUrl, task.offer.fileName);
-      await new Promise((r) => window.setTimeout(r, 300));
-      return;
+    if (useInPageStream) {
+      inPageTasks.push(task);
+    } else {
+      nativeLargeTasks.push(task);
     }
+  }
 
-    const handle = streamPipeDownload(
+  // Phase 1: Stream all in-page files to local Blobs WITHOUT triggering any <a download> click.
+  // Triggering a.click() mid-batch causes mobile/desktop browsers to abort the next pending fetch().
+  const pendingSaves: Array<{ blobUrl: string; fileName: string }> = [];
+  const concurrency = localDevice === 'desktop' ? 2 : 1;
+
+  await runWithConcurrency(inPageTasks, concurrency, async (task) => {
+    if (batchCancelledRef.current || !task.downloadUrl) return;
+    const handle = streamPipeChunks(
       task.downloadUrl,
-      task.offer.fileName,
-      task.offer.mimeType,
       task.offer.fileSize,
       createIncomingProgressUpdater(task.id, setIncomingOffers)
     );
     activePipeDownloadRef.current.set(task.id, handle);
     try {
-      const { blobUrl, bytesTransferred } = await handle.promise;
+      const { chunks, bytesTransferred } = await handle.promise;
       activePipeDownloadRef.current.delete(task.id);
+      const blob = new Blob(chunks, { type: 'application/octet-stream' });
+      const blobUrl = URL.createObjectURL(blob);
       savedBlobUrlsRef.current.set(task.id, blobUrl);
+      pendingSaves.push({ blobUrl, fileName: task.offer.fileName });
       setIncomingOffers((prev) =>
         prev.map((x) =>
           x.id === task.id
@@ -285,4 +293,24 @@ export async function executeBatchSequentialDownload(params: {
       markIncomingTaskFailed(task.id, msg, setIncomingOffers);
     }
   });
+
+  // Phase 2: All network streams for in-page files are complete; now trigger spaced local saves.
+  for (let i = 0; i < pendingSaves.length; i += 1) {
+    if (batchCancelledRef.current) return;
+    const item = pendingSaves[i];
+    triggerBlobSave(item.blobUrl, item.fileName);
+    if (i < pendingSaves.length - 1 || nativeLargeTasks.length > 0) {
+      await new Promise((r) => window.setTimeout(r, 350));
+    }
+  }
+
+  for (let i = 0; i < nativeLargeTasks.length; i += 1) {
+    if (batchCancelledRef.current) return;
+    const task = nativeLargeTasks[i];
+    if (!task.downloadUrl) continue;
+    triggerNativeDownload(task.downloadUrl, task.offer.fileName);
+    if (i < nativeLargeTasks.length - 1) {
+      await new Promise((r) => window.setTimeout(r, 350));
+    }
+  }
 }

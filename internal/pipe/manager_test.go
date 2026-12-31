@@ -6,6 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -287,6 +290,96 @@ func TestPipeBatchExtendsSiblingWaitingOffers(t *testing.T) {
 	}
 	if !bytes.Equal(rec2.Body.Bytes(), p2) {
 		t.Fatalf("payload #2 mismatch")
+	}
+}
+
+func TestPipeKeepAliveSequentialBatchNoDeadlinePoison(t *testing.T) {
+	readyCh := make(chan string, 16)
+	mgr := NewManager(10<<20, 5*time.Second, Callbacks{
+		OnReady: func(offer Offer, uploadURL string) {
+			readyCh <- uploadURL
+		},
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /download", func(w http.ResponseWriter, r *http.Request) {
+		_ = mgr.ServeDownload(r.Context(), r.URL.Query().Get("id"), r.URL.Query().Get("token"), w)
+	})
+	mux.HandleFunc("PUT /upload", func(w http.ResponseWriter, r *http.Request) {
+		_, err := mgr.ServeUpload(r.Context(), r.URL.Query().Get("id"), r.URL.Query().Get("token"), r.Body, http.NewResponseController(w))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// Dedicated persistent HTTP/1.1 clients to force Keep-Alive socket reuse across sequential files.
+	dlClient := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 1}}
+	ulClient := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 1}}
+	defer dlClient.CloseIdleConnections()
+	defer ulClient.CloseIdleConnections()
+
+	const count = 8
+	for i := 0; i < count; i++ {
+		payload := bytes.Repeat([]byte{byte('a' + i)}, 4096*(i+1))
+		created, err := mgr.CreateOffer(CreateParams{
+			Room: "lobby", SenderID: "s1", TargetPeerID: "t1",
+			FileName: fmt.Sprintf("file-%d.bin", i), FileSize: int64(len(payload)),
+		})
+		if err != nil {
+			t.Fatalf("CreateOffer %d failed: %v", i, err)
+		}
+
+		dlDone := make(chan error, 1)
+		go func() {
+			resp, err := dlClient.Get(fmt.Sprintf("%s/download?id=%s&token=%s", ts.URL, created.Offer.ID, created.DownloadToken))
+			if err != nil {
+				dlDone <- err
+				return
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			if err != nil {
+				dlDone <- err
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				dlDone <- fmt.Errorf("status=%d", resp.StatusCode)
+				return
+			}
+			if !bytes.Equal(got, payload) {
+				dlDone <- fmt.Errorf("payload mismatch len=%d want=%d", len(got), len(payload))
+				return
+			}
+			dlDone <- nil
+		}()
+
+		select {
+		case <-readyCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("file %d timed out waiting for ready", i)
+		}
+
+		req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/upload?id=%s&token=%s", ts.URL, created.Offer.ID, created.UploadToken), bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ulClient.Do(req)
+		if err != nil {
+			t.Fatalf("upload %d failed: %v", i, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("upload %d status=%d", i, resp.StatusCode)
+		}
+
+		if err := <-dlDone; err != nil {
+			t.Fatalf("download %d failed: %v", i, err)
+		}
 	}
 }
 

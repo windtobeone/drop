@@ -371,6 +371,10 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Now().Add(streamIdleTimeout))
+	defer func() {
+		// Clear custom write deadline after watcher exits so Keep-Alive reuse is never poisoned.
+		_ = rc.SetWriteDeadline(time.Time{})
+	}()
 
 	// Sender is connected and ready to stream; write download headers now.
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -388,7 +392,9 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 	}
 
 	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
 			_ = pr.CloseWithError(ctx.Err())
@@ -399,7 +405,10 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 		case <-stopWatch:
 		}
 	}()
-	defer close(stopWatch)
+	defer func() {
+		close(stopWatch)
+		<-watchDone
+	}()
 
 	buf := make([]byte, pipeBufferSize)
 	var transferred int64
@@ -506,10 +515,16 @@ func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Rea
 	if len(rc) > 0 && rc[0] != nil {
 		respCtrl = rc[0]
 		_ = respCtrl.SetReadDeadline(time.Now().Add(streamIdleTimeout))
+		defer func() {
+			// Clear custom read deadline after watcher exits so Keep-Alive reuse is never poisoned.
+			_ = respCtrl.SetReadDeadline(time.Time{})
+		}()
 	}
 
 	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
 			_ = pw.CloseWithError(ctx.Err())
@@ -524,7 +539,10 @@ func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Rea
 		case <-stopWatch:
 		}
 	}()
-	defer close(stopWatch)
+	defer func() {
+		close(stopWatch)
+		<-watchDone
+	}()
 
 	buf := make([]byte, pipeBufferSize)
 	var written int64
