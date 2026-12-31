@@ -1,0 +1,333 @@
+# Drop — 局域网双模式临时传输系统架构与 API 契约文档
+
+> 版本：v1.0.0  
+> 技术栈：Go 1.23+（单二进制 + `go:embed`） + React 18 / TypeScript / Vite / Tailwind CSS  
+> 传输基础：纯 HTTP / HTTPS 流式传输 + WebSocket 实时事件（无 WebRTC 依赖，HTTP 与 HTTPS 行为 100% 一致）
+
+---
+
+## 1. 系统定位与核心设计原则
+
+**Drop** 是一款轻量、免登录、开箱即用的局域网临时文件与文本互传服务，核心设计原则如下：
+
+1. **借鉴 PairDrop 的极简直观体验**：打开网页即自动进入局域网大厅（`lobby`），通过雷达视图实时发现同房间在线设备，支持点击/拖拽定向发送；同时提供**房间公共暂存栏**（发完即走、扫码/短码领取、一传多）、**纯文本互传**与**临时房间码隔离**。
+2. **HTTP / HTTPS 全环境无差异**：彻底放弃对安全上下文敏感的 WebRTC，所有文件均走标准 HTTP(S) 流式上传与浏览器原生下载，WebSocket 自动适配 `ws://` / `wss://`，剪贴板复制自动降级兼容 `http://192.168.x.x`，二维码纯前端离线生成。
+3. **双模式传输合一**：
+   - **临时暂存模式（`temp`）**：流式落盘至临时目录，支持异步取件、断点续传、二维码/短码领取，并通过**四重自动清理机制**保证不留垃圾。
+   - **零落盘直通模式（`pipe`）**：双端在线点对点传输时，后端使用纯内存流管道（`io.Pipe`）实时桥接上传流与下载流，**宿主机 0 字节写盘**、内存占用恒定且依然享受浏览器原生下载。
+4. **轻量零外部依赖**：无需 MySQL / Redis / SQLite，元数据全内存管理 + 临时文件目录自动清场；支持单二进制物理机部署与超轻量 Alpine Docker 镜像部署。
+
+---
+
+## 2. 系统总体架构
+
+```mermaid
+flowchart TB
+    subgraph Clients["局域网终端（桌面 / 手机浏览器，HTTP 或 HTTPS）"]
+        A["发送端浏览器"]
+        B["接收端浏览器 / 扫码设备"]
+    end
+
+    subgraph Server["Drop 单二进制服务（Go）"]
+        HTTP["HTTP/HTTPS Server & SPA 静态资源（go:embed）"]
+        HUB["Hub 房间与在线设备中心（WebSocket）"]
+        STORE["TempStore 临时暂存引擎 + 四重清理调度器"]
+        PIPE["PipeManager 零落盘内存管道引擎（io.Pipe）"]
+        LAN["LAN IP 自动探测"]
+    end
+
+    TMP[("宿主机临时目录 / tmpfs\n(上限 10GB, 默认 TTL 30m)")]
+
+    A <-->|"ws:// 或 wss:// 信令/雷达/通知"| HUB
+    B <-->|"ws:// 或 wss:// 信令/雷达/通知"| HUB
+    A -->|"POST /api/files (流式上传)"| STORE
+    STORE <-->|"流式读写 / TTL与配额删除"| TMP
+    B -->|"GET /api/files/:id/download (Range下载)"| STORE
+    A -->|"PUT /api/pipes/:id/upload"| PIPE
+    PIPE -->|"纯内存管道直通 (0落盘)"| B
+    HTTP --- HUB
+    HTTP --- STORE
+    HTTP --- PIPE
+    HTTP --- LAN
+```
+
+---
+
+## 3. 代码目录规范
+
+```text
+/root/drop
+├── docs/
+│   └── ARCHITECTURE.md          # 本架构与 API 契约文档
+├── cmd/drop/main.go             # 入口：配置加载、信号优雅停机、HTTP/HTTPS 服务启动
+├── internal/
+│   ├── config/config.go         # 环境变量与 CLI 参数解析、默认值与校验
+│   ├── hub/
+│   │   ├── hub.go               # 房间、在线设备管理、WS 读写泵与心跳、单播/广播
+│   │   └── naming.go            # 默认中文友好昵称生成 & UA 设备信息解析
+│   ├── storage/
+│   │   ├── store.go             # 临时暂存引擎（文件 + 内存文本）与四重自动清理
+│   │   └── store_test.go
+│   ├── pipe/
+│   │   ├── manager.go           # 零落盘内存管道状态机与生命周期管理
+│   │   └── manager_test.go
+│   ├── server/
+│   │   ├── server.go            # 路由注册、安全响应头、SPA 托管
+│   │   ├── handlers.go          # REST & WS 处理器实现
+│   │   ├── lan.go               # 局域网主物理网卡 IPv4 自动探测（过滤冗余容器网桥）
+│   │   └── server_test.go       # 端到端集成测试
+│   └── web/
+│       ├── embed.go             # go:embed 嵌入前端 dist/
+│       └── dist/                # 前端构建产物目录（仓库保留 .gitkeep，构建时填充）
+├── web/                         # React + Vite + TypeScript + Tailwind 前端项目
+├── deploy/drop.service          # 物理机 systemd 配置模板
+├── scripts/build.sh             # 一键构建前端与静态 Go 单二进制脚本
+├── Dockerfile                   # 多阶段构建极简容器镜像
+├── docker-compose.yml           # Docker Compose 部署编排
+└── README.md                    # 项目简介与快速部署指南
+```
+
+---
+
+## 4. 配置项与默认值契约
+
+所有配置同时支持 **环境变量** 与 **CLI Flag**（优先级：`CLI Flag > 环境变量 > 默认值`）。
+
+| 配置项 | 环境变量 | CLI Flag | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| 监听地址 | `DROP_ADDR` | `-addr` | `:8080` | 监听地址与端口 |
+| TLS 证书 | `DROP_TLS_CERT` | `-tls-cert` | `""` | 与私钥同时提供则启用内置 HTTPS |
+| TLS 私钥 | `DROP_TLS_KEY` | `-tls-key` | `""` | TLS 私钥路径 |
+| 外部基准地址 | `DROP_PUBLIC_URL` | `-public-url` | `""` | 反代或固定域名场景覆写二维码基址 |
+| 临时目录 | `DROP_DATA_DIR` | `-data-dir` | `./data/tmp` | 临时暂存文件目录（Docker 默认 `/data/tmp`） |
+| 单文件上限 | `DROP_MAX_FILE_SIZE` | `-max-file-size` | `5GB` | 支持带单位字符串或字节数，`0` 为不限制 |
+| 临时存储总上限 | `DROP_MAX_STORAGE` | `-max-storage` | `10GB` | 暂存文件总磁盘占用上限 |
+| 默认过期时间 | `DROP_DEFAULT_TTL` | `-default-ttl` | `30m` | 默认 30 分钟后自动清理 |
+| 最大过期时间 | `DROP_MAX_TTL` | `-max-ttl` | `24h` | 允许用户选择的最大 TTL |
+| 清理巡检周期 | `DROP_CLEANUP_INTERVAL` | `-cleanup-interval` | `15s` | 后台定时清道夫周期 |
+| 启动自动清场 | `DROP_CLEAN_ON_START` | `-clean-on-start` | `true` | 启动时自动清空临时目录历史残留 |
+| 直通确认超时 | `DROP_PIPE_TIMEOUT` | `-pipe-timeout` | `60s` | 零落盘直通邀请等待接收超时 |
+
+---
+
+## 5. 核心状态机与存储清理契约
+
+### 5.1 临时暂存引擎（`TempStore`）四重自动清理规则
+
+1. **阅后即焚（Download Limit）**：
+   - `maxDownloads = 0` 表示不限次数（仅受 TTL 约束）；
+   - `maxDownloads >= 1` 表示当完整下载次数达到 `maxDownloads` 后立即从可见列表移除、向房间广播 `item_removed`，并待所有活跃下载流结束后物理删除磁盘文件。
+   - **Range 下载防误判规则**：仅当响应为全量下载（无 `Range` 头）或 `Range` 覆盖到文件最后一个字节且写入完成时，才计入一次 `downloadCount`。
+2. **短 TTL 自动过期**：
+   - 每个条目记录 `expiresAt = createdAt + ttl`（默认 `30m`，客户端可传 `ttlSeconds`，后端钳制在 `[60s, maxTTL]`）；
+   - 后台定时巡检（`cleanupInterval`）与每次下载/查询时惰性检查双保险，过期即销毁并广播 `item_removed`。
+3. **总暂存容量硬上限（默认 `10GB`）与单文件上限（默认 `5GB`）**：
+   - 上传入口通过流式 `MultipartReader` / 原始流 + `io.LimitReader` 严格限制单文件字节数，超限立即终止并返回 `413 Payload Too Large`，同时删除未完成临时文件；
+   - 写入前先预检/动态扣减容量配额：若剩余空间不足，优先清理已过期文件；仍不足时，按 `createdAt` 从老到新自动淘汰未处于活跃下载中的旧暂存文件以腾出空间（并广播 `item_removed`）；若仍无法满足，返回 `507 Insufficient Storage`。
+4. **启动自动清场与活跃下载保护**：
+   - 服务启动时若 `CLEAN_ON_START=true`，清空 `DATA_DIR` 下遗留临时文件；
+   - 每个暂存文件维护 `activeDownloads` 引用计数，任何清理动作若发现 `activeDownloads > 0`，仅标记 `deleted = true` 对外不可见，待最后一个下载连接结束后立即 `os.Remove`，避免中断正在进行的下载。
+
+### 5.2 零落盘内存管道直通状态机（`PipeManager`）
+
+```mermaid
+stateDiagram-v2
+    [*] --> waiting_accept: POST /api/pipes (发送端发起邀请)
+    waiting_accept --> rejected: POST /api/pipes/:id/reject (接收端拒绝)
+    waiting_accept --> cancelled: POST /api/pipes/:id/cancel 或断线/超时
+    waiting_accept --> waiting_upload: GET /api/pipes/:id/download (接收端建立下载响应流)
+    waiting_upload --> streaming: PUT /api/pipes/:id/upload (发送端接通上传流)
+    waiting_upload --> cancelled: 上传等待超时(30s)或任一方断开
+    streaming --> completed: 数据完整经 io.Pipe 透传至 EOF
+    streaming --> failed: 任一方中断/取消/读写错误
+    rejected --> [*]
+    cancelled --> [*]
+    completed --> [*]
+    failed --> [*]
+```
+
+**关键防死锁与零落盘保证**：
+- 接收端在收到 WS 事件 `pipe_offer` 后，点击接受即先发起原生下载请求 `GET /api/pipes/{id}/download?token=<downloadToken>`；
+- 后端收到下载请求后，再通过 WS 向发送端下发 `pipe_ready`（附带 `uploadUrl`）；
+- 发送端收到 `pipe_ready` 后立即 `PUT /api/pipes/{id}/upload?token=<uploadToken>` 推流；
+- 后端仅分配固定 256KB 内存缓冲配合 `io.Pipe`，**0 字节写入磁盘**；双方任意一端断开（`r.Context().Done()`）都会立刻关闭管道并通知另一端清理状态。
+
+---
+
+## 6. 数据模型契约（JSON）
+
+### 6.1 `ServerConfigInfo`（`GET /api/info`）
+```json
+{
+  "version": "1.0.0",
+  "defaultRoom": "lobby",
+  "maxFileSize": 5368709120,
+  "maxStorage": 10737418240,
+  "usedStorage": 1048576,
+  "defaultTtlSeconds": 1800,
+  "maxTtlSeconds": 86400,
+  "pipeTimeoutSeconds": 60,
+  "lanUrls": ["http://192.168.1.10:8080"],
+  "publicUrl": ""
+}
+```
+
+### 6.2 `PeerInfo`
+```json
+{
+  "id": "p_a1b2c3d4e5f6",
+  "displayName": "银色海豚",
+  "deviceType": "desktop",
+  "deviceLabel": "Chrome · macOS",
+  "room": "lobby",
+  "joinedAt": "2026-12-31T01:55:00Z"
+}
+```
+- `deviceType` 枚举：`"desktop" | "mobile" | "tablet"`
+
+### 6.3 `TempItem`（暂存文件 / 文本）
+```json
+{
+  "id": "f_9f8e7d6c5b4a321098765432",
+  "code": "K7M3P9",
+  "room": "lobby",
+  "kind": "file",
+  "name": "demo.zip",
+  "mimeType": "application/zip",
+  "size": 20485760,
+  "textContent": "",
+  "senderId": "p_a1b2c3d4e5f6",
+  "senderName": "银色海豚",
+  "targetPeerId": "",
+  "createdAt": "2026-12-31T01:55:00Z",
+  "expiresAt": "2026-12-31T02:25:00Z",
+  "maxDownloads": 0,
+  "downloadCount": 0,
+  "downloadUrl": "/api/files/f_9f8e7d6c5b4a321098765432/download"
+}
+```
+- `kind` 枚举：`"file" | "text"`
+- 当 `kind == "text"` 时，`textContent` 包含纯文本内容，`downloadUrl` 为空字符串。
+- 当 `targetPeerId != ""` 时，为定向投递项（仅目标设备与发送设备可见，不向房间其他设备暴露）。
+
+### 6.4 `PipeOffer`（直通会话）
+```json
+{
+  "id": "pipe_1234567890abcdef",
+  "room": "lobby",
+  "senderId": "p_sender",
+  "senderName": "银色海豚",
+  "targetPeerId": "p_target",
+  "targetPeerName": "珊瑚狐狸",
+  "fileName": "ubuntu.iso",
+  "fileSize": 4294967296,
+  "mimeType": "application/octet-stream",
+  "status": "waiting_accept",
+  "createdAt": "2026-12-31T01:55:00Z",
+  "expiresAt": "2026-12-31T01:56:00Z"
+}
+```
+
+### 6.5 标准错误响应格式
+```json
+{
+  "error": {
+    "code": "FILE_TOO_LARGE",
+    "message": "文件超过单文件大小上限 (5 GB)"
+  }
+}
+```
+
+---
+
+## 7. REST API 契约
+
+所有 API 均使用相对路径，自动兼容 HTTP 与 HTTPS。
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `GET` | `/api/health` | 健康检查，返回 `{"status":"ok"}` |
+| `GET` | `/api/info` | 获取服务配置、配额使用量与本机局域网访问 URL 列表 |
+| `GET` | `/api/rooms/{room}/items?peerId={peerId}` | 获取当前房间对 `peerId` 可见的全部有效暂存文件与文本，返回 `{"items": TempItem[]}`（按时间倒序） |
+| `POST` | `/api/files` | 流式上传暂存文件。支持 `multipart/form-data`（字段 `file`）与原始二进制流（`fileName` 放 Query 或 `X-File-Name` 头），元数据通过 Query 参数 `room`, `senderId`, `senderName`, `targetPeerId`, `ttlSeconds`, `maxDownloads` 传递以保证零缓冲流式读盘，返回 `201 Created` + `TempItem` |
+| `GET` / `HEAD` | `/api/files/{id}/download` | 浏览器原生下载暂存文件（支持 `Range` 断点续传、安全响应头；`GET` 完整下载触发计数与阅后即焚） |
+| `DELETE` | `/api/files/{id}?room={room}` | 主动销毁指定暂存文件或文本，返回 `{"deleted":true,"id":"..."}` 并广播 `item_removed` |
+| `POST` | `/api/texts` | 发送纯文本至房间公共暂存栏或定向发送给指定设备，JSON body `{room, senderId, senderName, targetPeerId, content, ttlSeconds}`，返回 `201 Created` + `TempItem` |
+| `GET` | `/api/codes/{code}` | 根据 6 位取件短码查询有效 `TempItem` 元数据 |
+| `GET` / `HEAD` | `/api/codes/{code}/download` | 根据 6 位取件短码直接触发文件下载（用于手机扫码直下） |
+| `POST` | `/api/pipes` | 发起零落盘内存管道直通邀请，JSON body `{room, senderId, senderName, targetPeerId, fileName, fileSize, mimeType}`，返回 `201 Created` + `{"pipe": PipeOffer, "uploadToken": "..."}` |
+| `POST` | `/api/pipes/{id}/reject` | 接收端拒绝直通邀请，JSON body `{peerId}`，返回 `{"status":"rejected"}` |
+| `POST` | `/api/pipes/{id}/cancel` | 发送端或接收端取消直通会话，JSON body `{peerId}`，返回 `{"status":"cancelled"}` |
+| `GET` | `/api/pipes/{id}/download?token={downloadToken}` | 接收端发起原生下载流，挂载成功后服务端向发送端下发 `pipe_ready` |
+| `PUT` | `/api/pipes/{id}/upload?token={uploadToken}` | 发送端流式推送文件体，经 `io.Pipe` 实时透传给接收端下载流，完成后返回 `{"status":"completed","bytesTransferred":number}` |
+
+---
+
+## 8. WebSocket 实时协议契约
+
+连接地址：`/api/ws?room={room}&name={displayName}&deviceType={deviceType}`  
+协议自适应：前端在 `https:` 下使用 `wss://`，在 `http:` 下使用 `ws://`。
+
+所有消息均为统一信封 JSON：
+```json
+{
+  "type": "<event_type>",
+  "payload": {}
+}
+```
+
+### 8.1 客户端 -> 服务端消息
+
+| `type` | `payload` | 说明 |
+| :--- | :--- | :--- |
+| `rename` | `{"displayName": "我的 MacBook"}` | 修改当前设备显示昵称，服务端广播 `peer_updated` |
+| `ping` | `{}` | 应用层心跳保活（服务端同时支持 RFC6455 Ping/Pong） |
+
+### 8.2 服务端 -> 客户端消息
+
+| `type` | `payload` | 说明 |
+| :--- | :--- | :--- |
+| `welcome` | `{"self": PeerInfo, "peers": PeerInfo[], "items": TempItem[], "storage": {"used": number, "max": number}}` | 连接建立后的全量初始快照 |
+| `peer_joined` | `PeerInfo` | 有新设备加入当前房间 |
+| `peer_left` | `{"id": string}` | 有设备离开当前房间 |
+| `peer_updated` | `PeerInfo` | 有设备更新昵称 |
+| `item_added` | `TempItem` | 房间新增公共暂存项，或收到定向投递的文件/文本 |
+| `item_updated` | `TempItem` | 暂存项下载计数更新 |
+| `item_removed` | `{"id": string, "reason": "expired" \| "burned" \| "deleted" \| "evicted"}` | 暂存项已被清理或销毁 |
+| `storage_updated` | `{"used": number, "max": number}` | 临时存储占用实时变化 |
+| `pipe_offer` | `{"pipe": PipeOffer, "downloadToken": string, "downloadUrl": string}` | 仅推送给接收端：收到零落盘直通邀请 |
+| `pipe_ready` | `{"id": string, "uploadUrl": string}` | 仅推送给发送端：接收端下载流已就绪，请立即开始 `PUT` 推流 |
+| `pipe_progress` | `{"id": string, "bytesTransferred": number, "totalBytes": number}` | 节流推送给收发双方（约每 250ms） |
+| `pipe_completed` | `{"id": string, "bytesTransferred": number}` | 直通流完整结束 |
+| `pipe_rejected` | `{"id": string, "reason": string}` | 接收端拒绝邀请 |
+| `pipe_closed` | `{"id": string, "status": "cancelled" \| "failed", "reason": string}` | 任一方取消、超时或断流 |
+| `pong` | `{}` | 心跳响应 |
+
+---
+
+## 9. 安全与边界防护设计
+
+1. **防路径穿越与文件名净化**：服务端永远以内部随机 ID 命名磁盘文件，不直接使用用户上传文件名作为路径；响应头 `Content-Disposition` 严格过滤控制字符、换行符与路径分隔符，并提供 RFC 5987 `filename*=UTF-8''...` 编码支持中文文件名。
+2. **安全下载头**：所有下载接口强制设置 `X-Content-Type-Options: nosniff`、`Content-Disposition: attachment`、`Cache-Control: no-store`，防止内网 HTML/SVG XSS 执行。
+3. **直通令牌隔离**：每个直通会话生成独立 256-bit 随机 `uploadToken` 与 `downloadToken`，分别仅下发给发送端和接收端，防止同房间第三方越权劫持流。
+4. **纯文本防 XSS**：前端纯文本卡片全部按纯文本节点渲染，URL 自动提取仅允许 `http://` 与 `https://` 协议并附带 `rel="noopener noreferrer"`。
+5. **优雅关闭**：捕获 `SIGINT`/`SIGTERM`，平滑关闭 HTTP 服务器、终止活跃直通管道、等待请求收尾。
+
+---
+
+## 10. 部署方案契约
+
+### 10.1 Docker 部署
+- 多阶段 `Dockerfile`：
+  1. `node:20-alpine` 编译 React 前端（`web/dist`）；
+  2. `golang:1.23-alpine` 开启 `CGO_ENABLED=0` 嵌入前端并静态编译 `drop` 单二进制；
+  3. `alpine:latest` 运行态镜像（含 `ca-certificates`、`tzdata`，非 root 运行用户，镜像体积约 20~25MB）。
+- 提供 `docker-compose.yml`，默认暴露 `${DROP_PORT:-8080}:8080`，挂载 `./drop-tmp:/data/tmp`（同时注释给出挂载内存盘 `tmpfs` 的零落盘配置范例），镜像内置 `HEALTHCHECK`。
+
+### 10.2 物理机直接部署
+- 提供 `scripts/build.sh` 一键构建脚本：编译前端产物至 `internal/web/dist/` 并编译静态 `bin/drop` 单二进制（本机有 Go 则直编，无 Go 自动调用 Docker `golang:1.23-alpine` 容器编译）。
+- 运行示例：
+  - 纯 HTTP：`./bin/drop -addr :8080`
+  - 内置 HTTPS：`./bin/drop -addr :8443 -tls-cert /path/to/cert.pem -tls-key /path/to/key.pem`
+- 提供 `deploy/drop.service` 标准 systemd 单元模板。
+

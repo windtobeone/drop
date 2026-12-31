@@ -1,0 +1,21 @@
+# Build artifacts
+bin/
+data/
+drop-tmp/
+*.pem
+*.key
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# Embedded frontend build output (keep .gitkeep for go:embed)
+internal/web/dist/*
+!internal/web/dist/.gitkeep
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.log
+

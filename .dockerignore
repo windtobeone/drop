@@ -1,0 +1,12 @@
+.git
+.gitignore
+bin/
+data/
+drop-tmp/
+web/node_modules/
+web/dist/
+internal/web/dist/assets/
+*.log
+*.pem
+*.key
+
