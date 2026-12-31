@@ -1,0 +1,34 @@
+services:
+  drop:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: drop:latest
+    container_name: drop
+    restart: unless-stopped
+    ports:
+      - "${DROP_PORT:-8080}:8080"
+    environment:
+      # 监听地址（容器内）
+      DROP_ADDR: ":8080"
+      # 临时目录（重启自动清场）
+      DROP_DATA_DIR: "/data/tmp"
+      # 默认配额与自动清理策略
+      DROP_MAX_FILE_SIZE: "5GB"
+      DROP_MAX_STORAGE: "10GB"
+      DROP_DEFAULT_TTL: "30m"
+      DROP_MAX_TTL: "24h"
+      DROP_CLEANUP_INTERVAL: "15s"
+      DROP_CLEAN_ON_START: "true"
+      DROP_PIPE_TIMEOUT: "60s"
+      # 若通过宿主机局域网 IP 或反代域名访问，可显式填写便于手机扫码直连：
+      # DROP_PUBLIC_URL: "http://192.168.1.100:8080"
+      # 若需要容器直接提供 HTTPS，挂载证书并启用以下两项：
+      # DROP_TLS_CERT: "/certs/cert.pem"
+      # DROP_TLS_KEY: "/certs/key.pem"
+    volumes:
+      - ./drop-tmp:/data/tmp
+      # - ./certs:/certs:ro
+    # 如果宿主机内存充裕，希望临时暂存文件也完全不写物理硬盘，可将上面的 volumes 注释掉并取消下方 tmpfs 注释：
+    # tmpfs:
+    #   - /data/tmp:size=4G,mode=1777
