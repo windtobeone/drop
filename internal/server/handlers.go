@@ -59,8 +59,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	room := hub.NormalizeRoom(q.Get("room"))
 	name := q.Get("name")
 	deviceType := q.Get("deviceType")
+	preferredPeerID := q.Get("peerId")
 
-	client, peers := s.hub.Register(conn, room, name, deviceType, r.UserAgent())
+	client, peers := s.hub.Register(conn, room, name, deviceType, r.UserAgent(), preferredPeerID)
 	self := client.Info()
 	items := s.store.ListVisible(room, self.ID)
 	used, max := s.store.StorageUsage()

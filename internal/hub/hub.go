@@ -164,10 +164,13 @@ func (h *Hub) SetOnDisconnect(fn func(peer PeerInfo)) {
 }
 
 // Register creates and attaches a new WebSocket client to a room.
-func (h *Hub) Register(conn *websocket.Conn, room, desiredName, deviceType, userAgent string) (*Client, []PeerInfo) {
+// If preferredPeerID is valid and not held by an active connection, it is reused
+// to preserve peer identity across brief mobile background reconnects.
+func (h *Hub) Register(conn *websocket.Conn, room, desiredName, deviceType, userAgent, preferredPeerID string) (*Client, []PeerInfo) {
 	normRoom := NormalizeRoom(room)
 	dtype, dlabel := ParseDeviceFromUA(userAgent, deviceType)
 	cleanName := SanitizeDisplayName(desiredName)
+	cleanPeerID := SanitizePeerID(preferredPeerID)
 
 	h.mu.Lock()
 	roomMap, ok := h.rooms[normRoom]
@@ -193,8 +196,15 @@ func (h *Hub) Register(conn *websocket.Conn, room, desiredName, deviceType, user
 		}
 	}
 
+	peerID := GeneratePeerID()
+	if cleanPeerID != "" {
+		if _, inUse := h.peers[cleanPeerID]; !inUse {
+			peerID = cleanPeerID
+		}
+	}
+
 	info := PeerInfo{
-		ID:          GeneratePeerID(),
+		ID:          peerID,
 		DisplayName: cleanName,
 		DeviceType:  dtype,
 		DeviceLabel: dlabel,

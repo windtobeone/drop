@@ -14,6 +14,7 @@ import type {
   WelcomePayload,
 } from './types/api';
 import {
+  ApiError,
   MOBILE_PIPE_MAX_BYTES,
   cancelPipeSession,
   createPipeOffer,
@@ -22,13 +23,15 @@ import {
   fetchServerInfo,
   lookupByCode,
   rejectPipeOffer,
+  streamPipeChunks,
   streamPipeDownload,
   streamPipeUpload,
+  triggerBlobSave,
   triggerNativeDownload,
   uploadTempFile,
-  type PipeDownloadHandle,
   type PipeUploadHandle,
 } from './lib/api';
+import { buildBatchZipFileName, buildZipBlob, type ZipInputEntry } from './lib/zip';
 import { DropWSClient, type WSState } from './lib/ws';
 import { copyTextSafe } from './lib/clipboard';
 import { detectLocalDeviceType } from './lib/format';
@@ -39,6 +42,7 @@ import { RoomFeed } from './components/RoomFeed';
 import {
   TransferModal,
   type ActivePipeTask,
+  type BatchZipResult,
   type TempUploadTask,
 } from './components/TransferModal';
 import { QrModal } from './components/QrModal';
@@ -48,6 +52,25 @@ import { HigTooltip } from './components/HigTooltip';
 const LS_NAME_KEY = 'drop.displayName';
 const LS_THEME_KEY = 'drop.theme';
 const LS_MODE_KEY = 'drop.transferMode';
+const SS_PEER_ID_KEY = 'drop.tabPeerId';
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor;
+        cursor += 1;
+        await worker(items[idx]);
+      }
+    })
+  );
+}
 
 function getInitialRoom(): string {
   const params = new URLSearchParams(window.location.search);
@@ -115,6 +138,8 @@ export default function App() {
   const [incomingOffers, setIncomingOffers] = useState<ActivePipeTask[]>([]);
   const [outgoingPipes, setOutgoingPipes] = useState<ActivePipeTask[]>([]);
   const [uploadTasks, setUploadTasks] = useState<TempUploadTask[]>([]);
+  const [batchMode, setBatchMode] = useState<'zip' | 'sequential' | null>(null);
+  const [batchZip, setBatchZip] = useState<BatchZipResult | null>(null);
   const [textTargetPeers, setTextTargetPeers] = useState<PeerInfo[]>([]);
   const [pickupItem, setPickupItem] = useState<TempItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TempItem | null>(null);
@@ -133,14 +158,18 @@ export default function App() {
 
   const wsRef = useRef<DropWSClient | null>(null);
   const selfRef = useRef<PeerInfo | null>(null);
+  const peersRef = useRef<PeerInfo[]>([]);
   const pendingPipeFilesRef = useRef<Map<string, File>>(new Map());
   const activePipeUploadRef = useRef<Map<string, PipeUploadHandle>>(new Map());
-  const activePipeDownloadRef = useRef<Map<string, PipeDownloadHandle>>(new Map());
+  const activePipeDownloadRef = useRef<Map<string, { abort: () => void }>>(new Map());
   const savedBlobUrlsRef = useRef<Map<string, string>>(new Map());
+  const batchZipUrlRef = useRef<string | null>(null);
+  const batchCancelledRef = useRef<boolean>(false);
   const toastSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
   selfRef.current = self;
+  peersRef.current = peers;
 
   const revokeSavedBlob = useCallback((pipeId: string) => {
     const url = savedBlobUrlsRef.current.get(pipeId);
@@ -148,6 +177,14 @@ export default function App() {
       URL.revokeObjectURL(url);
       savedBlobUrlsRef.current.delete(pipeId);
     }
+  }, []);
+
+  const clearBatchZip = useCallback(() => {
+    if (batchZipUrlRef.current) {
+      URL.revokeObjectURL(batchZipUrlRef.current);
+      batchZipUrlRef.current = null;
+    }
+    setBatchZip(null);
   }, []);
 
   const notify = useCallback((message: string, variant: ToastVariant = 'info') => {
@@ -174,6 +211,10 @@ export default function App() {
       downloads.clear();
       blobs.forEach((url) => URL.revokeObjectURL(url));
       blobs.clear();
+      if (batchZipUrlRef.current) {
+        URL.revokeObjectURL(batchZipUrlRef.current);
+        batchZipUrlRef.current = null;
+      }
     };
   }, []);
 
@@ -299,22 +340,29 @@ export default function App() {
 
   useEffect(() => {
     const savedName = window.localStorage.getItem(LS_NAME_KEY) || '';
+    const savedPeerId = window.sessionStorage.getItem(SS_PEER_ID_KEY) || undefined;
     const deviceType = detectLocalDeviceType();
 
     const client = new DropWSClient({
       room,
       name: savedName,
       deviceType,
+      peerId: savedPeerId,
       onStateChange: setWsState,
       onEvent: (type, rawPayload) => {
         switch (type) {
           case 'welcome': {
             const p = rawPayload as WelcomePayload;
+            window.sessionStorage.setItem(SS_PEER_ID_KEY, p.self.id);
+            client.setPeerId(p.self.id);
+            selfRef.current = p.self;
+            peersRef.current = p.peers || [];
             setSelf(p.self);
             setPeers(p.peers || []);
             setItems(p.items || []);
             setSelectedPeerIds([]);
             if (p.storage) setStorage(p.storage);
+            client.markWelcomeReceived();
             break;
           }
           case 'peer_joined': {
@@ -585,21 +633,41 @@ export default function App() {
 
   // Single or multi-peer, single or multi-file send from PeerRadar:
   // - Temp mode: single copy per file, strictly visible only to selected targets + sender
-  // - Pipe mode: multi-file zero-disk pipe queue; >200 MiB files to mobile/tablet auto-route
+  // - Pipe mode: multi-file zero-disk pipe batch; >200 MiB files to mobile/tablet auto-route
   //   to targeted burn-after-download temp storage (maxDownloads = selected mobile count)
   const handleSendFilesToPeers = useCallback(
     async (targetPeers: PeerInfo[], files: File[]) => {
       if (targetPeers.length === 0 || files.length === 0) return;
 
-      if (transferMode === 'temp') {
-        enqueueTempUploads(files, targetPeers);
-        setSelectedPeerIds([]);
-        return;
+      // Mobile browsers may briefly pause WS while the native Gallery/File Picker is open;
+      // wait for foreground reconnect before sending and refresh target peer references.
+      if (wsRef.current && !wsRef.current.isReady()) {
+        const ready = await wsRef.current.waitForReady(4000);
+        if (!ready) {
+          notify('正在重连局域网房间，请稍后再试', 'destructive');
+          return;
+        }
       }
 
       const currentSelf = selfRef.current;
       if (!currentSelf) {
         notify('尚未连接到局域网房间，请稍后重试', 'destructive');
+        return;
+      }
+
+      const latestPeers = peersRef.current;
+      const resolvedTargets = targetPeers.map((orig) => {
+        const exact = latestPeers.find((p) => p.id === orig.id);
+        if (exact) return exact;
+        const byName = latestPeers.filter(
+          (p) => p.displayName === orig.displayName && p.id !== currentSelf.id
+        );
+        return byName.length === 1 ? byName[0] : orig;
+      });
+
+      if (transferMode === 'temp') {
+        enqueueTempUploads(files, resolvedTargets);
+        setSelectedPeerIds([]);
         return;
       }
 
@@ -621,15 +689,17 @@ export default function App() {
       let mobileLargeFallbackCount = 0;
 
       for (const file of validFiles) {
-        const mobileLargeTargets = targetPeers.filter(
+        const mobileLargeTargets = resolvedTargets.filter(
           (p) =>
             (p.deviceType === 'mobile' || p.deviceType === 'tablet') &&
             file.size > MOBILE_PIPE_MAX_BYTES
         );
-        const directTargets = targetPeers.filter(
+        const directTargets = resolvedTargets.filter(
           (p) =>
-            !((p.deviceType === 'mobile' || p.deviceType === 'tablet') &&
-              file.size > MOBILE_PIPE_MAX_BYTES)
+            !(
+              (p.deviceType === 'mobile' || p.deviceType === 'tablet') &&
+              file.size > MOBILE_PIPE_MAX_BYTES
+            )
         );
 
         if (mobileLargeTargets.length > 0) {
@@ -650,39 +720,61 @@ export default function App() {
         return;
       }
 
-      const results = await Promise.allSettled(
-        directPlans.map(({ file, peer }) =>
-          createPipeOffer({
-            room,
-            senderId: currentSelf.id,
-            senderName: currentSelf.displayName,
-            targetPeerId: peer.id,
-            fileName: file.name,
-            fileSize: file.size,
-            mimeType: file.type || 'application/octet-stream',
-          }).then((res) => ({ res, file }))
-        )
-      );
+      const dispatchPlans = async (sender: PeerInfo) => {
+        const results = await Promise.allSettled(
+          directPlans.map(({ file, peer }) =>
+            createPipeOffer({
+              room,
+              senderId: sender.id,
+              senderName: sender.displayName,
+              targetPeerId: peer.id,
+              fileName: file.name,
+              fileSize: file.size,
+              mimeType: file.type || 'application/octet-stream',
+            }).then((res) => ({ res, file }))
+          )
+        );
 
-      const createdTasks: ActivePipeTask[] = [];
-      let failedCount = 0;
+        const created: ActivePipeTask[] = [];
+        const errors: Error[] = [];
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            const { pipe } = r.value.res;
+            const file = r.value.file;
+            pendingPipeFilesRef.current.set(pipe.id, file);
+            created.push({
+              id: pipe.id,
+              direction: 'outgoing',
+              offer: pipe,
+              status: 'waiting_accept',
+              bytesTransferred: 0,
+              totalBytes: file.size,
+              speedBps: 0,
+            });
+          } else {
+            errors.push(r.reason instanceof Error ? r.reason : new Error('请求失败'));
+          }
+        }
+        return { created, errors };
+      };
 
-      for (const r of results) {
-        if (r.status === 'fulfilled') {
-          const { pipe } = r.value.res;
-          const file = r.value.file;
-          pendingPipeFilesRef.current.set(pipe.id, file);
-          createdTasks.push({
-            id: pipe.id,
-            direction: 'outgoing',
-            offer: pipe,
-            status: 'waiting_accept',
-            bytesTransferred: 0,
-            totalBytes: file.size,
-            speedBps: 0,
-          });
-        } else {
-          failedCount += 1;
+      let { created: createdTasks, errors: failedErrors } = await dispatchPlans(currentSelf);
+
+      // If mobile OS silently killed the TCP socket while the file picker was open,
+      // server returns SENDER_OFFLINE even though ws.readyState looked OPEN locally.
+      // Force a fresh handshake and retry once transparently.
+      if (
+        createdTasks.length === 0 &&
+        failedErrors.length > 0 &&
+        failedErrors.every((err) => err instanceof ApiError && err.code === 'SENDER_OFFLINE') &&
+        wsRef.current
+      ) {
+        wsRef.current.forceReconnect();
+        const reconnected = await wsRef.current.waitForReady(3500);
+        if (reconnected && selfRef.current) {
+          const retry = await dispatchPlans(selfRef.current);
+          createdTasks = retry.created;
+          failedErrors = retry.errors;
         }
       }
 
@@ -693,14 +785,15 @@ export default function App() {
           notify('已发起零落盘直通；发往移动设备的大文件已自动转为阅后即焚断点直传', 'info');
         } else if (createdTasks.length > 1) {
           notify(
-            failedCount > 0
-              ? `已发起 ${createdTasks.length} 项零落盘直通邀请（${failedCount} 项失败）`
-              : `已发起 ${createdTasks.length} 项零落盘直通邀请`,
+            failedErrors.length > 0
+              ? `已发起 ${createdTasks.length} 项直通邀请（${failedErrors.length} 项失败）`
+              : `已发起 ${createdTasks.length} 项直通邀请`,
             'info'
           );
         }
-      } else if (failedCount > 0) {
-        notify('无法发起直通传输：所选设备当前均不在线', 'destructive');
+      } else if (failedErrors.length > 0) {
+        const reason = failedErrors[0].message || '所选设备当前均不在线';
+        notify(`无法发起直通传输：${reason}`, 'destructive');
       }
     },
     [transferMode, enqueueTempUploads, info, room, notify]
@@ -916,6 +1009,266 @@ export default function App() {
     [notify, revokeSavedBlob]
   );
 
+  // Scheme A batch multi-file accept: 1-click ZIP Store packaging or sequential original files
+  const handleAcceptBatch = useCallback(
+    async (
+      selectedTasks: ActivePipeTask[],
+      rejectedTasks: ActivePipeTask[],
+      mode: 'zip' | 'sequential'
+    ) => {
+      if (selectedTasks.length === 0) return;
+
+      batchCancelledRef.current = false;
+      clearBatchZip();
+      setBatchMode(mode);
+
+      const selfId = selfRef.current?.id || '';
+      const rejectedIdSet = new Set(rejectedTasks.map((t) => t.id));
+      const selectedIdSet = new Set(selectedTasks.map((t) => t.id));
+
+      // Immediately reject unchecked files so sender stops waiting for them
+      if (rejectedTasks.length > 0) {
+        setIncomingOffers((prev) => prev.filter((x) => !rejectedIdSet.has(x.id)));
+        void Promise.allSettled(rejectedTasks.map((t) => rejectPipeOffer(t.id, selfId)));
+      }
+
+      setIncomingOffers((prev) =>
+        prev.map((x) =>
+          selectedIdSet.has(x.id)
+            ? { ...x, status: 'waiting_upload', bytesTransferred: 0, speedBps: 0 }
+            : x
+        )
+      );
+
+      if (mode === 'zip') {
+        const zipEntries: ZipInputEntry[] = [];
+        let totalPackedBytes = 0;
+
+        await runWithConcurrency(selectedTasks, 3, async (task) => {
+          if (batchCancelledRef.current || !task.downloadUrl) return;
+          let streamStartedAt = 0;
+
+          const handle = streamPipeChunks(
+            task.downloadUrl,
+            task.offer.fileSize,
+            (loaded, total) => {
+              if (streamStartedAt === 0 && loaded > 0) {
+                streamStartedAt = performance.now();
+              }
+              const elapsedSec =
+                streamStartedAt > 0
+                  ? Math.max(0.1, (performance.now() - streamStartedAt) / 1000)
+                  : 0.1;
+              const speedBps = loaded / elapsedSec;
+              setIncomingOffers((prev) =>
+                prev.map((x) =>
+                  x.id === task.id
+                    ? {
+                        ...x,
+                        status: 'streaming',
+                        bytesTransferred: Math.max(x.bytesTransferred, loaded),
+                        totalBytes: total || x.totalBytes,
+                        speedBps,
+                      }
+                    : x
+                )
+              );
+            }
+          );
+
+          activePipeDownloadRef.current.set(task.id, handle);
+          try {
+            const res = await handle.promise;
+            activePipeDownloadRef.current.delete(task.id);
+            zipEntries.push({
+              name: task.offer.fileName,
+              chunks: res.chunks,
+              size: res.bytesTransferred,
+            });
+            totalPackedBytes += res.bytesTransferred;
+            setIncomingOffers((prev) =>
+              prev.map((x) =>
+                x.id === task.id
+                  ? { ...x, status: 'completed', bytesTransferred: res.bytesTransferred, speedBps: 0 }
+                  : x
+              )
+            );
+          } catch (err) {
+            activePipeDownloadRef.current.delete(task.id);
+            const msg = err instanceof Error ? err.message : '直通接收失败';
+            setIncomingOffers((prev) =>
+              prev.map((x) => {
+                if (x.id !== task.id) return x;
+                if (x.status === 'completed' || x.status === 'cancelled') return x;
+                return { ...x, status: 'failed', reason: msg, speedBps: 0 };
+              })
+            );
+          }
+        });
+
+        if (!batchCancelledRef.current && zipEntries.length > 0) {
+          const packedCount = zipEntries.length;
+          const zipBlob = buildZipBlob(zipEntries);
+          zipEntries.length = 0; // release chunk references promptly
+          const zipUrl = URL.createObjectURL(zipBlob);
+          const zipFileName = buildBatchZipFileName(packedCount);
+          batchZipUrlRef.current = zipUrl;
+          setBatchZip({
+            url: zipUrl,
+            fileName: zipFileName,
+            count: packedCount,
+            totalBytes: totalPackedBytes,
+          });
+          triggerBlobSave(zipUrl, zipFileName);
+          notify(`已将 ${packedCount} 个文件打包为 ZIP 并触发保存`, 'success');
+        }
+        return;
+      }
+
+      // Sequential original-file mode
+      const localDevice = selfRef.current?.deviceType || detectLocalDeviceType();
+      const concurrency = localDevice === 'desktop' ? 2 : 1;
+      let succeededCount = 0;
+
+      await runWithConcurrency(selectedTasks, concurrency, async (task) => {
+        if (batchCancelledRef.current || !task.downloadUrl) return;
+        const useInPageStream =
+          localDevice !== 'desktop' || task.offer.fileSize <= MOBILE_PIPE_MAX_BYTES;
+
+        if (!useInPageStream) {
+          triggerNativeDownload(task.downloadUrl, task.offer.fileName);
+          succeededCount += 1;
+          await new Promise((r) => window.setTimeout(r, 300));
+          return;
+        }
+
+        let streamStartedAt = 0;
+        const handle = streamPipeDownload(
+          task.downloadUrl,
+          task.offer.fileName,
+          task.offer.mimeType,
+          task.offer.fileSize,
+          (loaded, total) => {
+            if (streamStartedAt === 0 && loaded > 0) {
+              streamStartedAt = performance.now();
+            }
+            const elapsedSec =
+              streamStartedAt > 0
+                ? Math.max(0.1, (performance.now() - streamStartedAt) / 1000)
+                : 0.1;
+            const speedBps = loaded / elapsedSec;
+            setIncomingOffers((prev) =>
+              prev.map((x) =>
+                x.id === task.id
+                  ? {
+                      ...x,
+                      status: 'streaming',
+                      bytesTransferred: Math.max(x.bytesTransferred, loaded),
+                      totalBytes: total || x.totalBytes,
+                      speedBps,
+                    }
+                  : x
+              )
+            );
+          }
+        );
+
+        activePipeDownloadRef.current.set(task.id, handle);
+        try {
+          const { blobUrl, bytesTransferred } = await handle.promise;
+          activePipeDownloadRef.current.delete(task.id);
+          savedBlobUrlsRef.current.set(task.id, blobUrl);
+          succeededCount += 1;
+          setIncomingOffers((prev) =>
+            prev.map((x) =>
+              x.id === task.id
+                ? {
+                    ...x,
+                    status: 'completed',
+                    bytesTransferred,
+                    savedBlobUrl: blobUrl,
+                    speedBps: 0,
+                  }
+                : x
+            )
+          );
+        } catch (err) {
+          activePipeDownloadRef.current.delete(task.id);
+          const msg = err instanceof Error ? err.message : '直通接收失败';
+          setIncomingOffers((prev) =>
+            prev.map((x) => {
+              if (x.id !== task.id) return x;
+              if (x.status === 'completed' || x.status === 'cancelled') return x;
+              return { ...x, status: 'failed', reason: msg, speedBps: 0 };
+            })
+          );
+        }
+      });
+
+      if (!batchCancelledRef.current && succeededCount > 0) {
+        notify(`已完成 ${succeededCount} 个文件直通保存`, 'success');
+      }
+    },
+    [clearBatchZip, notify]
+  );
+
+  const handleRejectBatch = useCallback(
+    async (tasks: ActivePipeTask[]) => {
+      const idSet = new Set(tasks.map((t) => t.id));
+      const selfId = selfRef.current?.id || '';
+      setIncomingOffers((prev) => prev.filter((x) => !idSet.has(x.id)));
+      setBatchMode(null);
+      clearBatchZip();
+      await Promise.allSettled(
+        tasks
+          .filter((t) => t.status === 'waiting_accept')
+          .map((t) => rejectPipeOffer(t.id, selfId))
+      );
+    },
+    [clearBatchZip]
+  );
+
+  const handleCancelBatch = useCallback(
+    async (tasks: ActivePipeTask[]) => {
+      batchCancelledRef.current = true;
+      const idSet = new Set(tasks.map((t) => t.id));
+      const selfId = selfRef.current?.id || '';
+
+      for (const t of tasks) {
+        const dl = activePipeDownloadRef.current.get(t.id);
+        if (dl) {
+          dl.abort();
+          activePipeDownloadRef.current.delete(t.id);
+        }
+        revokeSavedBlob(t.id);
+      }
+      clearBatchZip();
+      setBatchMode(null);
+      setIncomingOffers((prev) => prev.filter((x) => !idSet.has(x.id)));
+
+      await Promise.allSettled(
+        tasks
+          .filter((t) => t.status !== 'completed' && t.status !== 'rejected')
+          .map((t) => cancelPipeSession(t.id, selfId))
+      );
+      notify('已取消批量直通传输', 'info');
+    },
+    [clearBatchZip, notify, revokeSavedBlob]
+  );
+
+  const handleDismissBatch = useCallback(
+    (taskIds: string[]) => {
+      const idSet = new Set(taskIds);
+      for (const id of taskIds) {
+        revokeSavedBlob(id);
+      }
+      clearBatchZip();
+      setBatchMode(null);
+      setIncomingOffers((prev) => prev.filter((x) => !idSet.has(x.id)));
+    },
+    [clearBatchZip, revokeSavedBlob]
+  );
+
   const lanBaseUrls = useMemo(() => buildLanBaseUrls(info), [info]);
 
   const openLanQr = useCallback(() => {
@@ -1015,6 +1368,9 @@ export default function App() {
         pickupItem={pickupItem}
         deleteTarget={deleteTarget}
         deletingItem={deletingItem}
+        isMobileDevice={(self?.deviceType || detectLocalDeviceType()) !== 'desktop'}
+        batchMode={batchMode}
+        batchZip={batchZip}
         onAcceptPipe={handleAcceptPipe}
         onRejectPipe={(task) => void handleRejectPipe(task)}
         onCancelPipe={(task) => void handleCancelPipe(task)}
@@ -1022,6 +1378,12 @@ export default function App() {
           revokeSavedBlob(pipeId);
           setIncomingOffers((prev) => prev.filter((x) => x.id !== pipeId));
         }}
+        onAcceptBatch={(selected, rejected, mode) =>
+          void handleAcceptBatch(selected, rejected, mode)
+        }
+        onRejectBatch={(tasks) => void handleRejectBatch(tasks)}
+        onCancelBatch={(tasks) => void handleCancelBatch(tasks)}
+        onDismissBatch={handleDismissBatch}
         onDismissOutgoing={(pipeId) =>
           setOutgoingPipes((prev) => prev.filter((x) => x.id !== pipeId))
         }

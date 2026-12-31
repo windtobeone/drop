@@ -322,6 +322,10 @@ func (m *Manager) ServeDownload(ctx context.Context, id, token string, w http.Re
 	uploadURL := "/api/pipes/" + id + "/upload?token=" + sess.uploadToken
 	sess.mu.Unlock()
 
+	// Refresh accept timeout for sibling pending offers between the same peers
+	// so multi-file batches do not expire while earlier files are streaming.
+	m.extendPeerWaitingOffers(snap.SenderID, snap.TargetPeerID, id)
+
 	if m.callbacks.OnReady != nil {
 		m.callbacks.OnReady(snap, uploadURL)
 	}
@@ -518,6 +522,32 @@ func (m *Manager) ServeUpload(ctx context.Context, id, token string, body io.Rea
 		return written, copyErr
 	}
 	return written, downloadErr
+}
+
+func (m *Manager) extendPeerWaitingOffers(senderID, targetPeerID, excludeID string) {
+	m.mu.RLock()
+	pending := make([]*session, 0, len(m.sessions))
+	for id, s := range m.sessions {
+		if id == excludeID {
+			continue
+		}
+		pending = append(pending, s)
+	}
+	m.mu.RUnlock()
+
+	now := time.Now().UTC()
+	for _, s := range pending {
+		s.mu.Lock()
+		if !s.finalized &&
+			s.offer.Status == "waiting_accept" &&
+			s.offer.SenderID == senderID &&
+			s.offer.TargetPeerID == targetPeerID &&
+			s.acceptTimer != nil {
+			s.acceptTimer.Reset(m.pipeTimeout)
+			s.offer.ExpiresAt = now.Add(m.pipeTimeout)
+		}
+		s.mu.Unlock()
+	}
 }
 
 func (m *Manager) terminate(id, status, reason string) {

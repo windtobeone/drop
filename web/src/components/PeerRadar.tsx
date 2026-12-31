@@ -291,7 +291,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
               <>
                 <Zap className="w-4 h-4 text-accent-text shrink-0 mt-0.5 sm:mt-0" />
                 <span>
-                  直通模式：纯内存流实时透传，0 字节写盘，支持多文件发送；发往手机的大文件（&gt;200MB）自动阅后即焚断点直传
+                  直通模式：内存流实时直通，服务器不留盘，支持多文件一键接收；发往手机的大文件（&gt;200MB）自动阅后即焚断点直传
                 </span>
               </>
             ) : (

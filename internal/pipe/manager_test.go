@@ -222,3 +222,68 @@ func TestPipePeekOfferNonConsuming(t *testing.T) {
 	}
 }
 
+func TestPipeBatchExtendsSiblingWaitingOffers(t *testing.T) {
+	readyCh := make(chan string, 4)
+	mgr := NewManager(10<<20, 260*time.Millisecond, Callbacks{
+		OnReady: func(offer Offer, uploadURL string) {
+			readyCh <- offer.ID
+		},
+	})
+
+	p1 := []byte("first-file-in-batch")
+	p2 := []byte("second-file-in-batch")
+	o1, err := mgr.CreateOffer(CreateParams{
+		Room: "lobby", SenderID: "s1", TargetPeerID: "t1", FileName: "1.txt", FileSize: int64(len(p1)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o2, err := mgr.CreateOffer(CreateParams{
+		Room: "lobby", SenderID: "s1", TargetPeerID: "t1", FileName: "2.txt", FileSize: int64(len(p2)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait 160ms, then stream offer #1 (this must refresh offer #2's 260ms timer to ~420ms).
+	time.Sleep(160 * time.Millisecond)
+
+	rec1 := httptest.NewRecorder()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = mgr.ServeDownload(context.Background(), o1.Offer.ID, o1.DownloadToken, rec1)
+	}()
+	<-readyCh
+	if _, err := mgr.ServeUpload(context.Background(), o1.Offer.ID, o1.UploadToken, bytes.NewReader(p1)); err != nil {
+		t.Fatalf("upload #1 failed: %v", err)
+	}
+	wg.Wait()
+
+	// Wait another 160ms (total ~320ms > original 260ms timeout): offer #2 must still be alive!
+	time.Sleep(160 * time.Millisecond)
+	rec2 := httptest.NewRecorder()
+	var dl2Err error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dl2Err = mgr.ServeDownload(context.Background(), o2.Offer.ID, o2.DownloadToken, rec2)
+	}()
+	select {
+	case <-readyCh:
+	case <-time.After(time.Second):
+		t.Fatal("offer #2 expired prematurely instead of being extended")
+	}
+	if _, err := mgr.ServeUpload(context.Background(), o2.Offer.ID, o2.UploadToken, bytes.NewReader(p2)); err != nil {
+		t.Fatalf("upload #2 failed: %v", err)
+	}
+	wg.Wait()
+	if dl2Err != nil {
+		t.Fatalf("download #2 failed: %v", dl2Err)
+	}
+	if !bytes.Equal(rec2.Body.Bytes(), p2) {
+		t.Fatalf("payload #2 mismatch")
+	}
+}
+

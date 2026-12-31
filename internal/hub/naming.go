@@ -27,6 +27,24 @@ func GeneratePeerID() string {
 	return "p_" + hex.EncodeToString(b[:])
 }
 
+// SanitizePeerID validates an optional client-requested peer ID (format: p_<12..32 lowercase hex>).
+func SanitizePeerID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.HasPrefix(s, "p_") {
+		return ""
+	}
+	hexPart := s[2:]
+	if len(hexPart) < 12 || len(hexPart) > 32 {
+		return ""
+	}
+	for _, r := range hexPart {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return ""
+		}
+	}
+	return s
+}
+
 // GenerateDisplayName returns a friendly Chinese LAN device alias.
 func GenerateDisplayName() string {
 	a := randomIndex(len(adjectives))

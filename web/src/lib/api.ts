@@ -1,21 +1,33 @@
 import type { ApiErrorBody, PipeOffer, ServerConfigInfo, TempItem } from '../types/api';
 
-async function parseError(res: Response): Promise<string> {
+export class ApiError extends Error {
+  code?: string;
+  status: number;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function parseError(res: Response): Promise<ApiError> {
   try {
     const body = (await res.json()) as ApiErrorBody;
     if (body.error?.message) {
-      return body.error.message;
+      return new ApiError(body.error.message, res.status, body.error.code);
     }
   } catch {
     // ignore json parse failure
   }
-  return `请求失败 (HTTP ${res.status})`;
+  return new ApiError(`请求失败 (HTTP ${res.status})`, res.status);
 }
 
 export async function fetchServerInfo(): Promise<ServerConfigInfo> {
   const res = await fetch('/api/info', { cache: 'no-store' });
   if (!res.ok) {
-    throw new Error(await parseError(res));
+    throw await parseError(res);
   }
   return (await res.json()) as ServerConfigInfo;
 }
@@ -100,7 +112,7 @@ export async function deleteTempItem(id: string, room: string): Promise<void> {
     method: 'DELETE',
   });
   if (!res.ok) {
-    throw new Error(await parseError(res));
+    throw await parseError(res);
   }
 }
 
@@ -119,7 +131,7 @@ export async function createTextSnippet(input: {
     body: JSON.stringify(input),
   });
   if (!res.ok) {
-    throw new Error(await parseError(res));
+    throw await parseError(res);
   }
   return (await res.json()) as TempItem;
 }
@@ -129,7 +141,7 @@ export async function lookupByCode(code: string): Promise<TempItem> {
     cache: 'no-store',
   });
   if (!res.ok) {
-    throw new Error(await parseError(res));
+    throw await parseError(res);
   }
   return (await res.json()) as TempItem;
 }
@@ -149,7 +161,7 @@ export async function createPipeOffer(input: {
     body: JSON.stringify(input),
   });
   if (!res.ok) {
-    throw new Error(await parseError(res));
+    throw await parseError(res);
   }
   return (await res.json()) as { pipe: PipeOffer; uploadToken: string };
 }
@@ -161,7 +173,7 @@ export async function rejectPipeOffer(id: string, peerId: string): Promise<void>
     body: JSON.stringify({ peerId }),
   });
   if (!res.ok) {
-    throw new Error(await parseError(res));
+    throw await parseError(res);
   }
 }
 
@@ -172,7 +184,7 @@ export async function cancelPipeSession(id: string, peerId: string): Promise<voi
     body: JSON.stringify({ peerId }),
   });
   if (!res.ok && res.status !== 404) {
-    throw new Error(await parseError(res));
+    throw await parseError(res);
   }
 }
 
@@ -235,6 +247,16 @@ export function streamPipeUpload(
  */
 export const MOBILE_PIPE_MAX_BYTES = 200 * 1024 * 1024;
 
+export interface PipeChunksResult {
+  chunks: ArrayBuffer[];
+  bytesTransferred: number;
+}
+
+export interface PipeChunksHandle {
+  promise: Promise<PipeChunksResult>;
+  abort: () => void;
+}
+
 export interface PipeDownloadResult {
   blobUrl: string;
   bytesTransferred: number;
@@ -259,20 +281,17 @@ export function triggerBlobSave(blobUrl: string, fileName: string): void {
 }
 
 /**
- * Scheme A receiver-side in-page streaming download via fetch + ReadableStream.
- * Eliminates mobile browsers' hidden-iframe handoff to external DownloadManagers
- * that issue a second GET/HEAD and break one-shot zero-disk io.Pipe streams.
+ * Streams a pipe download into raw ArrayBuffer chunks via fetch + ReadableStream.
+ * Used both by single-file saves and Scheme A multi-file ZIP batch packaging.
  */
-export function streamPipeDownload(
+export function streamPipeChunks(
   downloadUrl: string,
-  fileName: string,
-  mimeType: string,
   expectedSize: number,
   onProgress?: (loaded: number, total: number) => void
-): PipeDownloadHandle {
+): PipeChunksHandle {
   const controller = new AbortController();
 
-  const promise = (async (): Promise<PipeDownloadResult> => {
+  const promise = (async (): Promise<PipeChunksResult> => {
     let res: Response;
     try {
       res = await fetch(downloadUrl, {
@@ -289,12 +308,12 @@ export function streamPipeDownload(
     }
 
     if (!res.ok) {
-      throw new Error(await parseError(res));
+      throw await parseError(res);
     }
 
     const headerLen = Number(res.headers.get('Content-Length') || 0);
     const total = expectedSize > 0 ? expectedSize : headerLen > 0 ? headerLen : 0;
-    const chunks: BlobPart[] = [];
+    const chunks: ArrayBuffer[] = [];
     let received = 0;
 
     if (res.body && typeof res.body.getReader === 'function') {
@@ -340,18 +359,41 @@ export function streamPipeDownload(
       onProgress(received, total || received);
     }
 
-    const blob = new Blob(chunks, {
-      type: mimeType || 'application/octet-stream',
-    });
-    const blobUrl = URL.createObjectURL(blob);
-    triggerBlobSave(blobUrl, fileName);
-
-    return { blobUrl, bytesTransferred: received };
+    return { chunks, bytesTransferred: received };
   })();
 
   return {
     promise,
     abort: () => controller.abort(),
+  };
+}
+
+/**
+ * Scheme A receiver-side in-page streaming download via fetch + ReadableStream.
+ * Eliminates mobile browsers' hidden-iframe handoff to external DownloadManagers
+ * that issue a second GET/HEAD and break one-shot zero-disk io.Pipe streams.
+ */
+export function streamPipeDownload(
+  downloadUrl: string,
+  fileName: string,
+  mimeType: string,
+  expectedSize: number,
+  onProgress?: (loaded: number, total: number) => void
+): PipeDownloadHandle {
+  const chunkHandle = streamPipeChunks(downloadUrl, expectedSize, onProgress);
+
+  const promise = chunkHandle.promise.then(({ chunks, bytesTransferred }) => {
+    const blob = new Blob(chunks, {
+      type: mimeType || 'application/octet-stream',
+    });
+    const blobUrl = URL.createObjectURL(blob);
+    triggerBlobSave(blobUrl, fileName);
+    return { blobUrl, bytesTransferred };
+  });
+
+  return {
+    promise,
+    abort: chunkHandle.abort,
   };
 }
 

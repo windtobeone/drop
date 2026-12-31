@@ -552,3 +552,46 @@ func TestMultiTargetBroadcastAndConcurrentPipes(t *testing.T) {
 	}
 }
 
+func TestWSPeerIDReuseOnReconnect(t *testing.T) {
+	cfg := newTestConfig(t)
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Connect with preferred peerId -> server honors it
+	wantedID := "p_aabbccddeeff0011"
+	ws1, gotID1 := dialWS(t, ts.URL, false, "room=lobby&name=Phone&deviceType=mobile&peerId="+wantedID)
+	if gotID1 != wantedID {
+		_ = ws1.Close()
+		t.Fatalf("expected peerId %s, got %s", wantedID, gotID1)
+	}
+
+	// 2. Concurrent second tab requesting the same active peerId must NOT hijack it
+	wsDup, gotDupID := dialWS(t, ts.URL, false, "room=lobby&name=Phone2&deviceType=mobile&peerId="+wantedID)
+	defer func() { _ = wsDup.Close() }()
+	if gotDupID == wantedID {
+		t.Fatalf("duplicate live connection must receive a fresh peerId, got %s", gotDupID)
+	}
+
+	// 3. Close ws1, wait briefly for Unregister, reconnect with same peerId -> reused!
+	_ = ws1.Close()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, online := srv.hub.GetPeer(wantedID); !online {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	ws2, gotID2 := dialWS(t, ts.URL, false, "room=lobby&name=Phone&deviceType=mobile&peerId="+wantedID)
+	defer func() { _ = ws2.Close() }()
+	if gotID2 != wantedID {
+		t.Fatalf("expected reconnected peerId %s to be reused, got %s", wantedID, gotID2)
+	}
+}
+
