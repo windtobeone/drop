@@ -213,7 +213,6 @@ export default function App() {
         room={dropRoom.room}
         defaultRoom={info?.defaultRoom || 'lobby'}
         wsState={dropRoom.wsState}
-        storage={dropRoom.storage}
         peerCount={dropRoom.peers.length}
         dark={dark}
         onToggleTheme={() => setDark((d) => !d)}
@@ -266,15 +265,16 @@ export default function App() {
                   customCode,
                 })
               }
-              onLookupCode={tempTransfers.handleLookupCode}
             />
 
             <RoomFeed
               items={dropRoom.items}
+              storage={dropRoom.storage}
               selfId={dropRoom.self?.id || ''}
               canDeleteItem={tempTransfers.canDeleteItem}
               onRequestDelete={tempTransfers.setDeleteTarget}
               onShowItemQr={openItemQr}
+              onLookupCode={tempTransfers.handleLookupCode}
               onNotify={notify}
             />
           </div>

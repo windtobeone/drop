@@ -12,22 +12,26 @@ import {
   FileImage,
   FileText,
   FileVideo,
+  HardDrive,
   Inbox,
+  KeyRound,
   QrCode,
   Search,
   Trash2,
 } from 'lucide-react';
-import type { TempItem } from '../types/api';
+import type { StorageUsage, TempItem } from '../types/api';
 import type { ToastVariant } from './ToastStack';
 import { copyTextSafe } from '../lib/clipboard';
 import { extractFirstHttpUrl, formatBytes, formatCountdown } from '../lib/format';
 
 interface RoomFeedProps {
   items: TempItem[];
+  storage: StorageUsage;
   selfId: string;
   canDeleteItem: (item: TempItem) => boolean;
   onRequestDelete: (item: TempItem) => void;
   onShowItemQr: (item: TempItem) => void;
+  onLookupCode: (code: string) => Promise<void>;
   onNotify: (msg: string, variant?: ToastVariant) => void;
 }
 
@@ -55,10 +59,12 @@ function renderFileIcon(item: TempItem) {
 
 export const RoomFeed: React.FC<RoomFeedProps> = ({
   items,
+  storage,
   selfId,
   canDeleteItem,
   onRequestDelete,
   onShowItemQr,
+  onLookupCode,
   onNotify,
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -66,6 +72,8 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
   const [expandedTextIds, setExpandedTextIds] = useState<Record<string, boolean>>({});
   const [kindFilter, setKindFilter] = useState<'all' | 'file' | 'text'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [codeInput, setCodeInput] = useState('');
+  const [searchingCode, setSearchingCode] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -103,17 +111,81 @@ export const RoomFeed: React.FC<RoomFeedProps> = ({
     setSearchQuery('');
   };
 
+  const handleCodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = codeInput.trim().toUpperCase();
+    if (!cleaned || searchingCode) return;
+    setSearchingCode(true);
+    try {
+      await onLookupCode(cleaned);
+      setCodeInput('');
+    } finally {
+      setSearchingCode(false);
+    }
+  };
+
+  const usagePct =
+    storage.max > 0 ? Math.min(100, Math.round((storage.used / storage.max) * 100)) : 0;
+
   return (
     <section className="hig-card flex-1 flex flex-col min-h-[280px]">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+      <div className="flex flex-wrap items-start justify-between gap-2.5 mb-3">
         <div>
-          <h2 className="hig-section-title">房间暂存栏</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="hig-section-title">房间暂存栏</h2>
+            <span className="hig-badge hig-tabular-nums">共 {items.length} 项</span>
+          </div>
           <p className="hig-caption mt-0.5">
             发完即可关闭页面，到期或领完后自动清理不留存
           </p>
         </div>
-        <span className="hig-badge hig-tabular-nums">共 {items.length} 项</span>
+
+        {/* Storage Quota Meter (Moved from 56px Header to Storage Card) */}
+        <div
+          className="flex items-center gap-2 hig-caption hig-tabular-nums pt-0.5"
+          aria-label={`暂存空间已用 ${formatBytes(storage.used)}，上限 ${formatBytes(storage.max)}`}
+        >
+          <HardDrive className="w-3.5 h-3.5 text-text-tertiary shrink-0" />
+          <span className="whitespace-nowrap">
+            {formatBytes(storage.used)} / {formatBytes(storage.max)}
+          </span>
+          <div className="w-16 h-1.5 drop-progress-track shrink-0">
+            <div
+              className="h-full drop-progress-fill"
+              data-warn={usagePct >= 80 ? 'true' : undefined}
+              style={{ width: `${usagePct}%` }}
+            />
+          </div>
+        </div>
       </div>
+
+      {/* Dedicated Pickup Code Lookup Bar (Receive Area) */}
+      <form onSubmit={handleCodeSubmit} className="flex items-center gap-2 mb-3">
+        <div className="relative flex-1 min-w-0">
+          <KeyRound className="w-4 h-4 text-text-tertiary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={codeInput}
+            onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
+            placeholder="输入 4–8 位取件码，领取私密或跨房间暂存内容"
+            aria-label="输入取件码"
+            maxLength={8}
+            className="hig-input hig-mono pl-9 w-full tracking-wider"
+            data-size="md"
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={!codeInput.trim()}
+          aria-busy={searchingCode ? 'true' : undefined}
+          className="hig-btn shrink-0"
+          data-variant="secondary"
+          data-size="md"
+        >
+          <Search className="w-4 h-4" />
+          查找取件
+        </button>
+      </form>
 
       {/* Filter Bar (shown whenever room has items or active filter) */}
       {(items.length > 0 || hasActiveFilter) && (

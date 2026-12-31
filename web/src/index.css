@@ -9,20 +9,28 @@ body,
   min-height: 100%;
 }
 
-/* Viewport-pinned header avoids Chromium sticky + backdrop-filter scroll lag jitter */
+/* Viewport-pinned header avoids Chromium sticky + backdrop-filter scroll lag jitter.
+   Outer bar spans 100% viewport; .drop-header-inner shares exact max-width & inline padding with .hig-main. */
 .drop-fixed-header {
   position: fixed;
   top: 0;
   left: 0;
   right: 0;
   width: 100%;
+  padding: 0;
   transform: translateZ(0);
 }
 
-@media (max-width: 639px) {
-  .drop-fixed-header {
-    padding-left: 12px;
-    padding-right: 12px;
+.drop-header-inner {
+  width: 100%;
+  max-width: 1440px;
+  margin-inline: auto;
+  padding-inline: var(--hig-space-6);
+}
+
+@media (max-width: 767px) {
+  .drop-header-inner {
+    padding-inline: var(--hig-space-4);
   }
 }
 

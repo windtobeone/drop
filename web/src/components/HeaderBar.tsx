@@ -4,24 +4,21 @@ import {
   Check,
   Copy,
   DoorOpen,
-  HardDrive,
   Moon,
   QrCode,
   Radio,
   Shuffle,
   Sun,
 } from 'lucide-react';
-import type { StorageUsage } from '../types/api';
 import type { WSState } from '../lib/ws';
 import type { ToastVariant } from './ToastStack';
-import { formatBytes, generateRandomRoomCode } from '../lib/format';
+import { generateRandomRoomCode } from '../lib/format';
 import { copyTextSafe } from '../lib/clipboard';
 
 interface HeaderBarProps {
   room: string;
   defaultRoom: string;
   wsState: WSState;
-  storage: StorageUsage;
   peerCount: number;
   dark: boolean;
   onToggleTheme: () => void;
@@ -36,7 +33,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   room,
   defaultRoom,
   wsState,
-  storage,
   peerCount,
   dark,
   onToggleTheme,
@@ -79,8 +75,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   }, [roomMenuOpen]);
 
   const isLobby = room === defaultRoom;
-  const usagePct =
-    storage.max > 0 ? Math.min(100, Math.round((storage.used / storage.max) * 100)) : 0;
 
   const validateRoomCode = (raw: string): string => {
     const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '');
@@ -128,46 +122,29 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
   return (
     <header className="hig-header hig-glass drop-fixed-header">
-      <div className="w-full max-w-[1440px] mx-auto flex items-center justify-between gap-2 sm:gap-4">
-        {/* Brand, Connection Status & Storage Quota */}
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
-          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-md bg-accent text-text-on-accent flex items-center justify-center shadow-xs shrink-0">
-            <Radio className="w-4 h-4 sm:w-5 sm:h-5" />
+      <div className="drop-header-inner flex items-center justify-between gap-2 sm:grid sm:grid-cols-[1fr_auto_1fr] sm:items-center sm:gap-4">
+        {/* Brand & Online Status (Single-Row 56px HIG Header) */}
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 shrink-0 sm:justify-self-start">
+          <div className="w-8 h-8 rounded-md bg-accent text-text-on-accent flex items-center justify-center shadow-xs shrink-0">
+            <Radio className="w-4 h-4" />
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 sm:gap-2">
-              <span className="hig-section-title whitespace-nowrap">Drop</span>
-              <span
-                className="hig-badge hig-tabular-nums whitespace-nowrap shrink-0"
-                data-variant={wsState === 'connected' ? 'success' : 'warning'}
-              >
-                {wsState === 'connected' ? (
-                  <span>
-                    {peerCount} <span className="hidden sm:inline">台</span>在线
-                  </span>
-                ) : (
-                  '重连中'
-                )}
-              </span>
-            </div>
-            <div className="hidden sm:flex items-center gap-2 hig-caption hig-tabular-nums mt-0.5">
-              <HardDrive className="w-3 h-3 shrink-0" />
+          <span className="hig-section-title whitespace-nowrap">Drop</span>
+          <span
+            className="hig-badge hig-tabular-nums whitespace-nowrap shrink-0"
+            data-variant={wsState === 'connected' ? 'success' : 'warning'}
+          >
+            {wsState === 'connected' ? (
               <span>
-                已暂存 {formatBytes(storage.used)} / {formatBytes(storage.max)}
+                {peerCount} <span className="hidden sm:inline">台</span>在线
               </span>
-              <div className="w-16 h-1.5 drop-progress-track">
-                <div
-                  className="h-full drop-progress-fill"
-                  data-warn={usagePct >= 80 ? 'true' : undefined}
-                  style={{ width: `${usagePct}%` }}
-                />
-              </div>
-            </div>
-          </div>
+            ) : (
+              '重连中'
+            )}
+          </span>
         </div>
 
-        {/* Center Room Switcher */}
-        <div className="relative min-w-0 shrink">
+        {/* Center Room Switcher (Strictly Centered on Desktop/Tablet Grid) */}
+        <div className="relative min-w-0 shrink sm:justify-self-center">
           <button
             ref={roomTriggerRef}
             type="button"
@@ -285,7 +262,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
 
         {/* Right Quick Actions */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 sm:justify-self-end">
           <button
             type="button"
             onClick={onOpenLanQr}

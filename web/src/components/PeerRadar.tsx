@@ -235,7 +235,7 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
       <section
         ref={radarSectionRef}
         onMouseDown={handleRadarMouseDown}
-        className={`hig-card flex flex-col justify-between relative overflow-hidden min-h-[420px] lg:min-h-[520px] ${
+        className={`hig-card flex-1 flex flex-col justify-between relative overflow-hidden min-h-[420px] lg:min-h-[520px] ${
           marqueeBox ? 'drop-radar-selecting' : ''
         }`}
       >
@@ -304,27 +304,39 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
           </div>
         </div>
 
-        {/* Mode Explanation Banner + Multi-select / Select-All Controls */}
+        {/* Concise Informational Mode Strip */}
         <div
           data-no-marquee="true"
-          className="relative z-10 mt-3 hig-banner flex-col sm:flex-row sm:items-center gap-2.5"
+          className="relative z-10 mt-3 hig-banner py-2 px-3 items-center"
         >
-          <div className="flex items-start sm:items-center gap-2 hig-caption text-text-primary min-w-0">
+          <div className="flex items-center gap-2 hig-caption text-text-primary min-w-0">
             {transferMode === 'pipe' ? (
               <>
-                <Zap className="w-4 h-4 text-accent-text shrink-0 mt-0.5 sm:mt-0" />
+                <Zap className="w-3.5 h-3.5 text-accent-text shrink-0" />
                 <span>
-                  直通模式：内存流实时直通，服务器不留盘，支持多文件一键接收；发往手机的大文件（&gt;200MB）自动阅后即焚断点直传
+                  直通模式：内存流直通不留盘，发往手机 &gt;200MB 自动转阅后即焚
                 </span>
               </>
             ) : (
               <>
-                <Archive className="w-4 h-4 text-accent-text shrink-0 mt-0.5 sm:mt-0" />
-                <span>暂存模式：仅上传 1 份，严格仅所选设备可见，按右侧 TTL / 阅后即焚自动清理</span>
+                <Archive className="w-3.5 h-3.5 text-accent-text shrink-0" />
+                <span>暂存模式：仅存 1 份且仅所选设备可见，按右侧策略自动清理</span>
               </>
             )}
           </div>
-          {otherPeers.length >= 2 && (
+        </div>
+
+        {/* Dedicated Multi-Select Toolbar (Decoupled from Info Banner) */}
+        {otherPeers.length >= 2 && (
+          <div
+            data-no-marquee="true"
+            className="relative z-10 mt-3 flex items-center justify-between gap-2"
+          >
+            <span className="hig-caption hig-tabular-nums">
+              {selectedPeers.length > 0
+                ? `已选 ${selectedPeers.length} / ${otherPeers.length} 台设备`
+                : `当前房间发现 ${otherPeers.length} 台其他设备`}
+            </span>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
@@ -352,8 +364,8 @@ export const PeerRadar: React.FC<PeerRadarProps> = ({
                 {allSelected ? '取消全选' : '全选设备'}
               </button>
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* Discovered Peers Grid */}
         <div className="relative z-10 flex-1 flex items-center justify-center py-6">

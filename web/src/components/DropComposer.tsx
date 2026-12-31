@@ -3,10 +3,7 @@ import {
   Clock,
   FileUp,
   Flame,
-  Globe,
-  KeyRound,
   Lock,
-  Search,
   Send,
   Type,
   UploadCloud,
@@ -24,7 +21,6 @@ interface DropComposerProps {
   onChangeVisibility: (v: 'public' | 'code') => void;
   onUploadRoomFiles: (files: File[], customCode?: string) => void;
   onSendRoomText: (content: string, customCode?: string) => Promise<void>;
-  onLookupCode: (code: string) => Promise<void>;
 }
 
 const TTL_OPTIONS = [
@@ -54,7 +50,6 @@ export const DropComposer: React.FC<DropComposerProps> = ({
   onChangeVisibility,
   onUploadRoomFiles,
   onSendRoomText,
-  onLookupCode,
 }) => {
   const [tab, setTab] = useState<'file' | 'text'>('file');
   const [isDragging, setIsDragging] = useState(false);
@@ -63,8 +58,6 @@ export const DropComposer: React.FC<DropComposerProps> = ({
   const [sendingText, setSendingText] = useState(false);
   const [customCode, setCustomCode] = useState('');
   const [customCodeError, setCustomCodeError] = useState('');
-  const [codeInput, setCodeInput] = useState('');
-  const [searchingCode, setSearchingCode] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const customCodeRef = useRef<HTMLInputElement | null>(null);
@@ -138,19 +131,6 @@ export const DropComposer: React.FC<DropComposerProps> = ({
     }
   };
 
-  const handleCodeSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = codeInput.trim().toUpperCase();
-    if (!cleaned || searchingCode) return;
-    setSearchingCode(true);
-    try {
-      await onLookupCode(cleaned);
-      setCodeInput('');
-    } finally {
-      setSearchingCode(false);
-    }
-  };
-
   const isPrivateCode = visibility === 'code';
   const effectiveMaxTtl = maxTtlSeconds > 0 ? maxTtlSeconds : 86400;
   const ttlOptions = (() => {
@@ -167,8 +147,8 @@ export const DropComposer: React.FC<DropComposerProps> = ({
 
   return (
     <section className="hig-card">
-      {/* Top Bar: HIG Segmented Tabs + Compact Pickup Code Lookup */}
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+      {/* Single Clean Header Row: Content Type Segmented Tabs + Private Code Switch */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3.5">
         <div className="hig-tabs-segmented" role="tablist" aria-label="投放内容类型">
           <button
             type="button"
@@ -192,96 +172,54 @@ export const DropComposer: React.FC<DropComposerProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleCodeSubmit} className="flex items-center gap-2">
-          <div className="relative">
-            <KeyRound className="w-3.5 h-3.5 text-text-tertiary absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={codeInput}
-              onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-              placeholder="输入取件码"
-              aria-label="输入取件码"
-              maxLength={8}
-              className="hig-input hig-mono pl-8 w-36 tracking-wider"
-              data-size="sm"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={!codeInput.trim()}
-            aria-busy={searchingCode ? 'true' : undefined}
-            className="hig-btn"
-            data-variant="secondary"
-            data-size="sm"
-          >
-            <Search className="w-3.5 h-3.5" />
-            查找取件
-          </button>
-        </form>
-      </div>
-
-      {/* Visibility Mode Switcher: Room Public vs Private Pickup Locker */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
-        <div className="hig-tabs-segmented" role="tablist" aria-label="暂存可见范围">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={!isPrivateCode}
-            onClick={() => {
-              onChangeVisibility('public');
-              setCustomCodeError('');
+        <label
+          className="hig-control-label"
+          data-tooltip="开启后大厅他人不可见，对方须凭取件码或扫码领取"
+        >
+          <input
+            type="checkbox"
+            role="switch"
+            checked={isPrivateCode}
+            onChange={(e) => {
+              onChangeVisibility(e.target.checked ? 'code' : 'public');
+              if (!e.target.checked) setCustomCodeError('');
             }}
-            className="inline-flex items-center gap-1.5"
-          >
-            <Globe className="w-3.5 h-3.5" />
-            <span>房间公开共享</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={isPrivateCode}
-            onClick={() => onChangeVisibility('code')}
-            className="inline-flex items-center gap-1.5"
-          >
-            <Lock className="w-3.5 h-3.5" />
-            <span>凭码私密取件</span>
-          </button>
-        </div>
-
-        <span className="hig-caption">
-          {isPrivateCode
-            ? '大厅他人不可见，必须凭取件码或扫码领取'
-            : '当前房间内所有设备均可见，仅发件人可销毁'}
-        </span>
+            className="hig-switch"
+          />
+          <Lock
+            className={`w-3.5 h-3.5 shrink-0 ${
+              isPrivateCode ? 'text-accent-text' : 'text-text-tertiary'
+            }`}
+          />
+          <span className="font-medium whitespace-nowrap">凭码私密取件</span>
+        </label>
       </div>
 
-      {/* Optional Custom Pickup Code Field (Zero-CLS) in Private Code Mode */}
+      {/* Optional Custom Pickup Code Field (Strict HIG Top-Aligned Zero-CLS Form Field) */}
       {isPrivateCode && (
         <div className="hig-field mb-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="customPickupCodeInput" className="hig-label mb-0 whitespace-nowrap">
-              自定义取件码（选填）
-            </label>
-            <input
-              ref={customCodeRef}
-              id="customPickupCodeInput"
-              type="text"
-              value={customCode}
-              onChange={(e) => {
-                const next = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-                setCustomCode(next);
-                if (customCodeError) setCustomCodeError(validateCustomCode(next));
-              }}
-              onBlur={() => {
-                if (customCode.trim()) setCustomCodeError(validateCustomCode(customCode));
-              }}
-              aria-invalid={customCodeError ? 'true' : undefined}
-              placeholder="留空随机生成 6 位码"
-              maxLength={8}
-              className="hig-input hig-mono w-48 tracking-wider"
-              data-size="sm"
-            />
-          </div>
+          <label htmlFor="customPickupCodeInput" className="hig-label">
+            自定义取件码（选填）
+          </label>
+          <input
+            ref={customCodeRef}
+            id="customPickupCodeInput"
+            type="text"
+            value={customCode}
+            onChange={(e) => {
+              const next = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+              setCustomCode(next);
+              if (customCodeError) setCustomCodeError(validateCustomCode(next));
+            }}
+            onBlur={() => {
+              if (customCode.trim()) setCustomCodeError(validateCustomCode(customCode));
+            }}
+            aria-invalid={customCodeError ? 'true' : undefined}
+            placeholder="留空自动生成 6 位随机码"
+            maxLength={8}
+            className="hig-input hig-mono w-full sm:w-64 tracking-wider"
+            data-size="md"
+          />
           <div className="hig-field-msg" data-error={customCodeError ? 'true' : undefined}>
             {customCodeError || CUSTOM_CODE_HINT}
           </div>
@@ -410,7 +348,7 @@ export const DropComposer: React.FC<DropComposerProps> = ({
         </form>
       )}
 
-      {/* Auto-Cleanup Policy Bar (Custom .hig-select controls) */}
+      {/* Auto-Cleanup Policy Bar (Custom .hig-select controls at standard 36px md height) */}
       <div className="mt-4 pt-3 border-t border-border-subtle flex flex-wrap items-center gap-x-4 gap-y-2">
         <label className="inline-flex items-center gap-2 hig-caption text-text-primary">
           <Clock className="w-3.5 h-3.5 text-text-tertiary shrink-0" />
@@ -419,7 +357,7 @@ export const DropComposer: React.FC<DropComposerProps> = ({
             value={ttlSeconds}
             onChange={(e) => onChangeTtl(Number(e.target.value))}
             className="hig-select w-28 hig-tabular-nums"
-            data-size="sm"
+            data-size="md"
           >
             {ttlOptions.map((opt) => (
               <option key={opt.value} value={opt.value}>
@@ -437,7 +375,7 @@ export const DropComposer: React.FC<DropComposerProps> = ({
               value={maxDownloads}
               onChange={(e) => onChangeMaxDownloads(Number(e.target.value))}
               className="hig-select w-36 hig-tabular-nums"
-              data-size="sm"
+              data-size="md"
             >
               {BURN_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
