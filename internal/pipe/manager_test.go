@@ -135,6 +135,9 @@ func TestPipeRejectCancelAndAuth(t *testing.T) {
 	if err := mgr.ServeDownload(context.Background(), o2.Offer.ID, "bad-token", httptest.NewRecorder()); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden on bad token, got %v", err)
 	}
+	if err := mgr.Cancel(o2.Offer.ID, ""); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden on empty peerID cancel, got %v", err)
+	}
 	if err := mgr.Cancel(o2.Offer.ID, "s1"); err != nil {
 		t.Fatalf("Cancel failed: %v", err)
 	}

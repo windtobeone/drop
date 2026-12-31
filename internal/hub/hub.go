@@ -1,8 +1,10 @@
 package hub
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,10 +12,12 @@ import (
 )
 
 const (
-	writeWait      = 10 * time.Second
-	pongWait       = 60 * time.Second
-	pingPeriod     = 25 * time.Second
-	maxMessageSize = 16 * 1024
+	writeWait          = 10 * time.Second
+	pongWait           = 60 * time.Second
+	pingPeriod         = 25 * time.Second
+	maxMessageSize     = 16 * 1024
+	reconnectGraceTTL  = 5 * time.Minute
+	maxDisconnectedCap = 2048
 )
 
 // PeerInfo matches the API contract for an online peer.
@@ -34,9 +38,12 @@ type Envelope struct {
 
 // Client represents a single active WebSocket peer connection.
 type Client struct {
-	hub  *Hub
-	conn *websocket.Conn
-	send chan []byte
+	hub       *Hub
+	conn      *websocket.Conn
+	send      chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+	peerToken string
 
 	mu   sync.RWMutex
 	info PeerInfo
@@ -49,6 +56,11 @@ func (c *Client) Info() PeerInfo {
 	return c.info
 }
 
+// PeerToken returns the private session secret owned exclusively by this connection.
+func (c *Client) PeerToken() string {
+	return c.peerToken
+}
+
 // SetDisplayName updates the client's display name safely.
 func (c *Client) SetDisplayName(name string) PeerInfo {
 	c.mu.Lock()
@@ -58,11 +70,28 @@ func (c *Client) SetDisplayName(name string) PeerInfo {
 	return out
 }
 
+func (c *Client) closeDone() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+	})
+}
+
+// enqueue delivers a frame without ever sending on a closed channel (race-free).
 func (c *Client) enqueue(data []byte) {
 	select {
+	case <-c.done:
+		return
+	default:
+	}
+
+	select {
+	case <-c.done:
+		return
 	case c.send <- data:
 	default:
-		// Slow consumer; drop frame rather than blocking the hub.
+		// Slow consumer; close socket so client reconnects cleanly with a fresh snapshot.
+		c.closeDone()
+		_ = c.conn.Close()
 	}
 }
 
@@ -125,12 +154,12 @@ func (c *Client) writePump() {
 
 	for {
 		select {
-		case msg, ok := <-c.send:
+		case <-c.done:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if !ok {
-				_ = c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
+			_ = c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+			return
+		case msg := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
 				return
 			}
@@ -143,11 +172,17 @@ func (c *Client) writePump() {
 	}
 }
 
+type disconnectedPeer struct {
+	token     string
+	expiresAt time.Time
+}
+
 // Hub manages rooms and connected WebSocket peers.
 type Hub struct {
 	mu           sync.RWMutex
 	rooms        map[string]map[string]*Client
 	peers        map[string]*Client
+	disconnected map[string]disconnectedPeer
 	onDisconnect func(peer PeerInfo)
 	onRename     func(peer PeerInfo)
 }
@@ -155,8 +190,9 @@ type Hub struct {
 // NewHub initializes a new room and peer registry.
 func NewHub() *Hub {
 	return &Hub{
-		rooms: make(map[string]map[string]*Client),
-		peers: make(map[string]*Client),
+		rooms:        make(map[string]map[string]*Client),
+		peers:        make(map[string]*Client),
+		disconnected: make(map[string]disconnectedPeer),
 	}
 }
 
@@ -181,16 +217,39 @@ func (h *Hub) getOnRename() func(peer PeerInfo) {
 	return fn
 }
 
+// VerifyPeerToken returns true iff peerID is online and token matches its private session token.
+func (h *Hub) VerifyPeerToken(peerID, token string) bool {
+	cleanID := strings.TrimSpace(peerID)
+	cleanToken := strings.TrimSpace(token)
+	if cleanID == "" || cleanToken == "" {
+		return false
+	}
+	h.mu.RLock()
+	client, ok := h.peers[cleanID]
+	h.mu.RUnlock()
+	if !ok || client.peerToken == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(client.peerToken), []byte(cleanToken)) == 1
+}
+
 // Register creates and attaches a new WebSocket client to a room.
-// If preferredPeerID is valid and not held by an active connection, it is reused
-// to preserve peer identity across brief mobile background reconnects.
-func (h *Hub) Register(conn *websocket.Conn, room, desiredName, deviceType, userAgent, preferredPeerID string) (*Client, []PeerInfo) {
+// preferredPeerID is reused ONLY when not currently active AND accompanied by
+// a valid matching preferredPeerToken from a recent disconnect (prevents identity hijack).
+func (h *Hub) Register(
+	conn *websocket.Conn,
+	room, desiredName, deviceType, userAgent, preferredPeerID, preferredPeerToken string,
+) (*Client, []PeerInfo) {
 	normRoom := NormalizeRoom(room)
 	dtype, dlabel := ParseDeviceFromUA(userAgent, deviceType)
 	cleanName := SanitizeDisplayName(desiredName)
 	cleanPeerID := SanitizePeerID(preferredPeerID)
+	cleanToken := strings.TrimSpace(preferredPeerToken)
+	now := time.Now().UTC()
 
 	h.mu.Lock()
+	h.pruneDisconnectedLocked(now)
+
 	roomMap, ok := h.rooms[normRoom]
 	if !ok {
 		roomMap = make(map[string]*Client)
@@ -215,9 +274,16 @@ func (h *Hub) Register(conn *websocket.Conn, room, desiredName, deviceType, user
 	}
 
 	peerID := GeneratePeerID()
-	if cleanPeerID != "" {
+	peerToken := GeneratePeerToken()
+	if cleanPeerID != "" && cleanToken != "" {
 		if _, inUse := h.peers[cleanPeerID]; !inUse {
-			peerID = cleanPeerID
+			if prev, hadPrev := h.disconnected[cleanPeerID]; hadPrev &&
+				now.Before(prev.expiresAt) &&
+				subtle.ConstantTimeCompare([]byte(prev.token), []byte(cleanToken)) == 1 {
+				peerID = cleanPeerID
+				peerToken = prev.token
+				delete(h.disconnected, cleanPeerID)
+			}
 		}
 	}
 
@@ -227,14 +293,16 @@ func (h *Hub) Register(conn *websocket.Conn, room, desiredName, deviceType, user
 		DeviceType:  dtype,
 		DeviceLabel: dlabel,
 		Room:        normRoom,
-		JoinedAt:    time.Now().UTC(),
+		JoinedAt:    now,
 	}
 
 	client := &Client{
-		hub:  h,
-		conn: conn,
-		send: make(chan []byte, 64),
-		info: info,
+		hub:       h,
+		conn:      conn,
+		send:      make(chan []byte, 64),
+		done:      make(chan struct{}),
+		peerToken: peerToken,
+		info:      info,
 	}
 
 	roomMap[info.ID] = client
@@ -254,6 +322,23 @@ func (h *Hub) Register(conn *websocket.Conn, room, desiredName, deviceType, user
 	return client, peers
 }
 
+func (h *Hub) pruneDisconnectedLocked(now time.Time) {
+	for id, rec := range h.disconnected {
+		if !now.Before(rec.expiresAt) {
+			delete(h.disconnected, id)
+		}
+	}
+	if len(h.disconnected) > maxDisconnectedCap {
+		// Drop arbitrary excess expired/oldest entries to bound memory.
+		for id := range h.disconnected {
+			delete(h.disconnected, id)
+			if len(h.disconnected) <= maxDisconnectedCap/2 {
+				break
+			}
+		}
+	}
+}
+
 // StartClient launches the read and write goroutines for a registered client.
 func (h *Hub) StartClient(client *Client) {
 	go client.writePump()
@@ -263,24 +348,35 @@ func (h *Hub) StartClient(client *Client) {
 // Unregister removes a client and broadcasts peer_left.
 func (h *Hub) Unregister(client *Client) {
 	info := client.Info()
+	now := time.Now().UTC()
 
 	h.mu.Lock()
-	_, exists := h.peers[info.ID]
-	if !exists {
+	existing, exists := h.peers[info.ID]
+	if !exists || existing != client {
 		h.mu.Unlock()
+		client.closeDone()
 		return
 	}
 	delete(h.peers, info.ID)
 	if roomMap, ok := h.rooms[info.Room]; ok {
-		delete(roomMap, info.ID)
+		if roomMap[info.ID] == client {
+			delete(roomMap, info.ID)
+		}
 		if len(roomMap) == 0 {
 			delete(h.rooms, info.Room)
 		}
 	}
+	if client.peerToken != "" {
+		h.pruneDisconnectedLocked(now)
+		h.disconnected[info.ID] = disconnectedPeer{
+			token:     client.peerToken,
+			expiresAt: now.Add(reconnectGraceTTL),
+		}
+	}
 	cb := h.onDisconnect
-	close(client.send)
 	h.mu.Unlock()
 
+	client.closeDone()
 	h.BroadcastRoom(info.Room, "peer_left", map[string]string{"id": info.ID}, info.ID)
 	if cb != nil {
 		cb(info)
@@ -383,6 +479,7 @@ func (h *Hub) CloseAll() {
 	h.mu.RUnlock()
 
 	for _, c := range clients {
+		c.closeDone()
 		_ = c.conn.Close()
 	}
 }
@@ -401,4 +498,3 @@ func encodeEnvelope(eventType string, payload any) ([]byte, error) {
 		Payload: payload,
 	})
 }
-

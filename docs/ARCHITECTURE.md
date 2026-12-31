@@ -159,7 +159,7 @@ stateDiagram-v2
 - **非消费型 `HEAD` 探测保护**：服务端单独注册 `HEAD /api/pipes/{id}/download`，通过 `PipeManager.PeekOffer` 校验令牌与会话状态后仅返回 `Content-Type`、`Content-Disposition`、`Content-Length` 等元数据响应头，**绝不消耗或提前启动一次性 `io.Pipe`**；
 - **移动端直通下载方案 A（页面内 `fetch` 流式接收 + 多文件批量勾选一键收 + 大文件自动阅后即焚兜底）**：
   - 接收端对 `≤ 200 MiB` 文件（及移动端接收场景）采用页面内 `fetch()` + `ReadableStream` 分块拉流，彻底规避移动端浏览器（夸克/Chrome Android/系统下载器）在隐藏 `<iframe>` 下载时因交接给外部 `DownloadManager` 发起二次 `GET` 导致一次性管道被提前消费、手机卡 `0%` 的问题；拉流完成后由本地 `Blob URL` 触发 `<a download>` 保存，并在完成弹窗保留一键「重新保存文件」入口直至弹窗关闭；
-  - **多文件批量一键接收与自动续期**：当同一发送方发来 ≥ 2 个直通文件时，接收端自动合并为单个批量勾选弹窗（默认全选，未勾选文件自动拒绝）；移动端默认主按钮为「打包下载所选（ZIP）」（纯前端零压缩 ZIP Store + CRC-32 + UTF-8 文件名，单次保存不被手机浏览器拦截多下载），桌面端默认主按钮为「接收所选文件」（自动顺序拉流保存原文件，旁配「打包 ZIP 下载」）；后端在任一文件进入 `ServeDownload` 时自动刷新同收发双方其余待接收队列的 `acceptTimer`，确保多文件批量拉流不会中途超时；
+  - **多文件批量一键接收与自动续期**：当同一发送方发来 ≥ 2 个直通文件时，接收端自动合并为单个批量勾选弹窗（默认全选，未勾选文件自动拒绝）；移动端默认主按钮为「打包下载所选（ZIP）」（纯前端零压缩 ZIP Store + CRC-32 + UTF-8 文件名 + 严格 ZIP32 边界校验，内存打包设安全上限：移动端 `200 MiB`、桌面端 `512 MiB`，超限时禁用打包并引导逐个原文件接收），桌面端默认主按钮为「接收所选文件」（自动顺序拉流保存原文件，旁配「打包 ZIP 下载」）；所有前端 `blob:` 下载链接强制固定 `Content-Type: application/octet-stream`（绝不复用不可信的 `offer.mimeType`）以杜绝同源 HTML/SVG XSS；后端在任一文件进入 `ServeDownload` 时自动刷新同收发双方其余待接收队列的 `acceptTimer`，确保多文件批量拉流不会中途超时；
   - 桌面端接收 `> 200 MiB` 超大文件时仍使用浏览器原生下载（`<a download>`），保持浏览器恒定低内存直写磁盘；
   - 发送端处于零落盘直通模式且向 `mobile` / `tablet` 设备发送 `> 200 MiB` 文件时，自动将对应移动目标切换为**定向阅后即焚暂存**（`maxDownloads = 选中移动设备数`，严格仅收发双方可见），兼顾移动系统下载器 `HEAD`/`Range` 断点续传与下载即删盘；
 - 后端收到 `GET` 下载请求后，再通过 WS 向发送端下发 `pipe_ready`（附带 `uploadUrl`）；
@@ -230,7 +230,7 @@ stateDiagram-v2
   - `"code"`（**凭码私密取件**）：不向房间其他设备广播或展示，列表仅发送者本机可见；其他设备必须输入 4–8 位取件码（`GET /api/codes/{code}`，默认随机 6 位，支持发件人自定义 4–8 位字母/数字口令）或扫描专属下载二维码方可获取；
   - `"targeted"`（**精准定向与多选群发**）：指定 1 个或多个目标设备（`targetPeerIds` 非空）时，**服务端仅保存 1 份文件/文本**，严格仅对 `senderId` 及 `targetPeerIds` 列表中的目标设备可见与推送 WS 事件，同一房间内未选中的其他设备完全不可见；`targetPeerId` 在单目标场景同步填入首个目标 ID 以保持向后兼容。
 - 当 `kind == "text"` 时，`textContent` 包含纯文本内容，`downloadUrl` 为空字符串。
-- **销毁权限契约（仅发送者可销毁）**：服务端为每条暂存记录生成私有 256-bit `deleteToken`，仅在创建接口 `201 Created` 响应体中返回给发送端（严禁出现在房间列表、取件查询或 WebSocket 广播中）。`DELETE /api/files/{id}` 必须校验有效 `deleteToken`（Header `X-Delete-Token` 或 Query `token`）或匹配的 `peerId == senderId`，非发送者一律返回 `403 Forbidden`。
+- **销毁权限契约（仅发送者可销毁）**：服务端为每条暂存记录生成私有 256-bit `deleteToken`，仅在创建接口 `201 Created` 响应体中返回给发送端（严禁出现在房间列表、取件查询或 WebSocket 广播中）。`DELETE /api/files/{id}` 必须校验有效 `deleteToken`（Header `X-Delete-Token` 或 Query `token`）或经 `X-Peer-Token` 验签通过且匹配的 `senderId`，未认证或非发送者一律返回 `403 Forbidden`。
 
 ### 6.4 `PipeOffer`（直通会话）
 ```json
@@ -270,16 +270,16 @@ stateDiagram-v2
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | 健康检查，返回 `{"status":"ok"}` |
 | `GET` | `/api/info` | 获取服务配置、配额使用量与本机局域网访问 URL 列表 |
-| `GET` | `/api/rooms/{room}/items?peerId={peerId}` | 获取当前房间对 `peerId` 可见的全部有效暂存文件与文本，返回 `{"items": TempItem[]}`（按时间倒序） |
-| `POST` | `/api/files` | 流式上传暂存文件。支持 `multipart/form-data`（字段 `file`）与原始二进制流（`fileName` 放 Query 或 `X-File-Name` 头），元数据通过 Query 参数 `room`, `senderId`, `senderName`, `visibility`（`public`\|`code`）, `code`（可选 4–8 位自定义字母数字取件码）, `targetPeerId`, `targetPeerIds`（逗号分隔多目标 ID）, `ttlSeconds`, `maxDownloads` 传递以保证零缓冲流式读盘，返回 `201 Created` + `TempItem`（含仅发件人可见的 `deleteToken`） |
+| `GET` | `/api/rooms/{room}/items?peerId={peerId}` | 获取当前房间对 `peerId` 可见的全部有效暂存文件与文本，返回 `{"items": TempItem[]}`（按时间倒序）。仅当请求头 `X-Peer-Token` 通过服务端验签时才返回该 `peerId` 的定向/私密条目，否则仅返回房间公开条目 |
+| `POST` | `/api/files` | 流式上传暂存文件。支持 `multipart/form-data`（字段 `file`）与原始二进制流（`fileName` 放 Query 或 `X-File-Name` 头），元数据通过 Query 参数 `room`, `senderId`, `senderName`, `visibility`（`public`\|`code`）, `code`（可选 4–8 位自定义字母数字取件码）, `targetPeerId`, `targetPeerIds`（逗号分隔多目标 ID）, `ttlSeconds`, `maxDownloads` 传递以保证零缓冲流式读盘；携带 `senderId` 时须附带匹配的 `X-Peer-Token` 请求头，返回 `201 Created` + `TempItem`（含仅发件人可见的 `deleteToken`） |
 | `GET` / `HEAD` | `/api/files/{id}/download` | 浏览器原生下载暂存文件（支持 `Range` 断点续传、安全响应头；`GET` 完整下载触发计数与阅后即焚） |
-| `DELETE` | `/api/files/{id}?room={room}&peerId={peerId}` | 主动销毁指定暂存文件或文本（**仅发送者可操作**，通过 `X-Delete-Token` 头 / `token` 参数或匹配的 `peerId` 鉴权，越权返回 `403`），返回 `{"deleted":true,"id":"..."}` 并通知有权限的客户端 `item_removed` |
-| `POST` | `/api/texts` | 发送纯文本至房间公共暂存、凭码私密取件或精准定向群发，JSON body `{room, senderId, senderName, visibility, code, targetPeerId, targetPeerIds, content, ttlSeconds}`，返回 `201 Created` + `TempItem`（含 `deleteToken`） |
+| `DELETE` | `/api/files/{id}?room={room}&peerId={peerId}` | 主动销毁指定暂存文件或文本（**仅发送者可操作**，通过 `X-Delete-Token` 头 / `token` 参数或经 `X-Peer-Token` 验签的 `peerId` 鉴权，越权返回 `403`），返回 `{"deleted":true,"id":"..."}` 并通知有权限的客户端 `item_removed` |
+| `POST` | `/api/texts` | 发送纯文本至房间公共暂存、凭码私密取件或精准定向群发（`Content-Type: application/json`，携带 `senderId` 时须带 `X-Peer-Token`），JSON body `{room, senderId, senderName, visibility, code, targetPeerId, targetPeerIds, content, ttlSeconds}`，返回 `201 Created` + `TempItem`（含 `deleteToken`） |
 | `GET` | `/api/codes/{code}` | 根据 4–8 位取件码查询有效 `TempItem` 元数据（支持领取私密/跨房间暂存内容） |
 | `GET` / `HEAD` | `/api/codes/{code}/download` | 根据取件码直接触发文件下载（用于手机扫码直下） |
-| `POST` | `/api/pipes` | 发起零落盘内存管道直通邀请，JSON body `{room, senderId, senderName, targetPeerId, fileName, fileSize, mimeType}`，返回 `201 Created` + `{"pipe": PipeOffer, "uploadToken": "..."}` |
-| `POST` | `/api/pipes/{id}/reject` | 接收端拒绝直通邀请，JSON body `{peerId}`，返回 `{"status":"rejected"}` |
-| `POST` | `/api/pipes/{id}/cancel` | 发送端或接收端取消直通会话，JSON body `{peerId}`，返回 `{"status":"cancelled"}` |
+| `POST` | `/api/pipes` | 发起零落盘内存管道直通邀请（`Content-Type: application/json`，须带匹配 `senderId` 的 `X-Peer-Token`），JSON body `{room, senderId, senderName, targetPeerId, fileName, fileSize, mimeType}`，返回 `201 Created` + `{"pipe": PipeOffer, "uploadToken": "..."}` |
+| `POST` | `/api/pipes/{id}/reject` | 接收端拒绝直通邀请（`Content-Type: application/json`，须带匹配 `peerId` 的 `X-Peer-Token`），JSON body `{peerId}`，返回 `{"status":"rejected"}` |
+| `POST` | `/api/pipes/{id}/cancel` | 发送端或接收端取消直通会话（`Content-Type: application/json`，须带匹配 `peerId` 的 `X-Peer-Token`），JSON body `{peerId}`，返回 `{"status":"cancelled"}` |
 | `HEAD` | `/api/pipes/{id}/download?token={downloadToken}` | 非消费型元数据探测（`PeekOffer`），仅校验令牌与状态并返回 `Content-Length`/`Content-Disposition` 响应头，不消耗管道亦不触发 `pipe_ready` |
 | `GET` | `/api/pipes/{id}/download?token={downloadToken}` | 接收端发起下载流（`≤ 200 MiB` 由页面内 `fetch` 流式接收，桌面端 `> 200 MiB` 走浏览器原生下载），挂载成功后服务端向发送端下发 `pipe_ready` |
 | `PUT` | `/api/pipes/{id}/upload?token={uploadToken}` | 发送端流式推送文件体，经 `io.Pipe` 实时透传给接收端下载流，完成后返回 `{"status":"completed","bytesTransferred":number}` |
@@ -288,10 +288,11 @@ stateDiagram-v2
 
 ## 8. WebSocket 实时协议契约
 
-连接地址：`/api/ws?room={room}&name={displayName}&deviceType={deviceType}&peerId={preferredPeerId}`  
+连接地址：`/api/ws?room={room}&name={displayName}&deviceType={deviceType}&peerId={preferredPeerId}&peerToken={peerToken}`  
 协议自适应：前端在 `https:` 下使用 `wss://`，在 `http:` 下使用 `ws://`。  
-连接稳定性保障：
-- `peerId` 为可选的标签页级稳定标识（保存在前端 `sessionStorage`，格式 `p_[0-9a-f]{12,32}`）；当手机切去系统相册选文件或页面短时断线重连且该 ID 未被其他活跃连接占用时，服务端优先复用原 `peerId`，避免对端持有的目标设备引用失效；
+安全与连接稳定性保障：
+- **同源校验（防 CSWSH）**：服务端校验 WebSocket 握手 `Origin` 头（允许非浏览器空 `Origin`；存在 `Origin` 时其主机必须匹配当前请求 `Host` 或 `DROP_PUBLIC_URL` 主机）；
+- **会话密钥 `peerToken` 与防劫持断线复用**：服务端在 `welcome` 帧中向当前连接单独下发 256-bit 随机 `peerToken`（前端存于标签页 `sessionStorage`，严禁对外广播）；断线后 5 分钟内重连仅在同时提供匹配的 `peerId` 与 `peerToken` 时复用原 `peerId`，防止他人劫持在线设备身份；
 - 前端监听 `document.visibilitychange` 与 `window.online`，从后台切回前台时立即检测并快速重连；发送直通文件前自动等待 WS 就绪并在命中 `SENDER_OFFLINE` 时自动重连重试 1 次，同时透传真实后端错误信息。
 
 所有消息均为统一信封 JSON：
@@ -313,7 +314,7 @@ stateDiagram-v2
 
 | `type` | `payload` | 说明 |
 | :--- | :--- | :--- |
-| `welcome` | `{"self": PeerInfo, "peers": PeerInfo[], "items": TempItem[], "storage": {"used": number, "max": number}}` | 连接建立后的全量初始快照 |
+| `welcome` | `{"self": PeerInfo, "peerToken": string, "peers": PeerInfo[], "items": TempItem[], "storage": {"used": number, "max": number}}` | 连接建立后的全量初始快照（含仅归属当前连接的私有 `peerToken`） |
 | `peer_joined` | `PeerInfo` | 有新设备加入当前房间 |
 | `peer_left` | `{"id": string}` | 有设备离开当前房间 |
 | `peer_updated` | `PeerInfo` | 有设备更新昵称（前端同步刷新在线雷达、房间暂存栏及弹窗中对应设备的显示名称） |
@@ -363,7 +364,9 @@ stateDiagram-v2
 
 1. **防路径穿越与文件名净化**：服务端永远以内部随机 ID 命名磁盘文件，不直接使用用户上传文件名作为路径；响应头 `Content-Disposition` 严格过滤控制字符、换行符与路径分隔符，并提供 RFC 5987 `filename*=UTF-8''...` 编码支持中文文件名。
 2. **安全下载头**：所有下载接口强制设置 `X-Content-Type-Options: nosniff`、`Content-Disposition: attachment`、`Cache-Control: no-store`，防止内网 HTML/SVG XSS 执行。
-3. **直通令牌隔离**：每个直通会话生成独立 256-bit 随机 `uploadToken` 与 `downloadToken`，分别仅下发给发送端和接收端，防止同房间第三方越权劫持流。
+3. **会话与直通令牌隔离 + 防跨站劫持**：
+   - 每个 WebSocket 连接签发独立 256-bit `peerToken`（通过 `X-Peer-Token` 鉴权私密列表、直通发起/取消/拒绝、发件身份声明与断线复用）；每个直通会话生成独立 256-bit 随机 `uploadToken` 与 `downloadToken`，分别仅下发给发送端和接收端；
+   - WebSocket 握手与状态变更 REST 请求强制 `Origin` 同源校验（支持 `DROP_PUBLIC_URL` 域名），JSON 写接口强制校验 `Content-Type: application/json`，阻断 CSWSH 与跨站伪造写请求。
 4. **纯文本防 XSS**：前端纯文本卡片全部按纯文本节点渲染，URL 自动提取仅允许 `http://` 与 `https://` 协议并附带 `rel="noopener noreferrer"`。
 5. **优雅关闭**：捕获 `SIGINT`/`SIGTERM`，平滑关闭 HTTP 服务器、终止活跃直通管道、等待请求收尾。
 
@@ -374,8 +377,8 @@ stateDiagram-v2
 通过 `.github/workflows/release.yml` 借助 GitHub Actions 自动完成测试门禁（Go `go vet` / `go test -race` + 前端 `tsc --noEmit` / `vite build`）并自动产出两类零源码部署制品（无需配置额外 Secret，复用内置 `GITHUB_TOKEN`）：
 
 ### 11.1 GitHub Actions 自动构建与制品
-- **GHCR 多架构容器镜像**（`ghcr.io/windtobeone/drop`）：支持 `linux/amd64` 与 `linux/arm64`；推送 `main` 更新 `:latest` 与 `:sha-<短哈希>`，推送 `v*` Tag 额外发布 `:vX.Y.Z` / `:X.Y`。`Dockerfile` 内置 `org.opencontainers.image.source` OCI 标签并支持 `BUILD_VERSION` 注入 `drop/internal/config.Version`。
-- **GitHub Releases 静态单二进制**：推送 `main` 同步刷新滚动版本 `latest` Release，推送 `v*` Tag 创建不可变版本 Release，随附 `drop-linux-amd64`、`drop-linux-arm64` 与 `SHA256SUMS`。
+- **GHCR 多架构容器镜像**（`ghcr.io/windtobeone/drop`）：支持 `linux/amd64` 与 `linux/arm64`；仅在 `main` 分支或正式 `vX.Y.Z` Tag 时更新 `:latest`（预发布 Tag 如 `v1.0.0-rc.1` 绝不覆写 `:latest`），同时附带 `:sha-<短哈希>` 与 `:vX.Y.Z` / `:X.Y.Z` / `:X.Y` 标签。`Dockerfile` 内置 `org.opencontainers.image.source` OCI 标签并支持 `BUILD_VERSION` 注入 `drop/internal/config.Version`。
+- **GitHub Releases 静态单二进制**：推送 `main` 发布至独立滚动预发布标签 `edge`（`--prerelease`，不干扰稳定版 `/releases/latest` 指针），推送 `v*` Tag 创建不可变版本 Release（含 `-` 的预发布 Tag 自动加 `--prerelease`），随附 `drop-linux-amd64`、`drop-linux-arm64` 与 `SHA256SUMS`。`scripts/install.sh` 支持 `DROP_VERSION=latest`（优先拉最新稳定 SemVer，无稳定版时自动回退 `edge`）、`edge`（紧跟 `main`）或指定 `vX.Y.Z`。
 
 ### 11.2 生产机零源码部署（完整运维手册见 `docs/PRODUCTION_DEPLOY.md`）
 - **Docker 生产部署**：无需拉取源码，使用 `docker run` 一条命令或单文件 `docker-compose.prod.yml` 直拉 `ghcr.io/windtobeone/drop:latest` 启动；后续升级只需 `docker pull` / `docker compose pull && docker compose up -d`。

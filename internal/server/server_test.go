@@ -39,7 +39,7 @@ func newTestConfig(t *testing.T) *config.Config {
 	}
 }
 
-func dialWS(t *testing.T, baseURL string, tlsInsecure bool, query string) (*websocket.Conn, string) {
+func dialWS(t *testing.T, baseURL string, tlsInsecure bool, query string) (*websocket.Conn, string, string) {
 	t.Helper()
 	wsURL := strings.Replace(baseURL, "http://", "ws://", 1)
 	wsURL = strings.Replace(wsURL, "https://", "wss://", 1)
@@ -62,11 +62,27 @@ func dialWS(t *testing.T, baseURL string, tlsInsecure bool, query string) (*webs
 		Self struct {
 			ID string `json:"id"`
 		} `json:"self"`
+		PeerToken string `json:"peerToken"`
 	}
 	if err := json.Unmarshal(frame.Payload, &welcome); err != nil {
 		t.Fatalf("decode welcome: %v", err)
 	}
-	return conn, welcome.Self.ID
+	if welcome.PeerToken == "" {
+		t.Fatalf("expected non-empty welcome peerToken")
+	}
+	return conn, welcome.Self.ID, welcome.PeerToken
+}
+
+func postJSONWithPeer(client *http.Client, url, peerToken string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPost, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if peerToken != "" {
+		req.Header.Set("X-Peer-Token", peerToken)
+	}
+	return client.Do(req)
 }
 
 func readWSFrame(t *testing.T, conn *websocket.Conn) wsFrame {
@@ -129,11 +145,11 @@ func TestEndToEndHTTPAndHTTPS(t *testing.T) {
 			_ = resp.Body.Close()
 
 			// 2. Connect two peers in lobby and one isolated peer in room-x
-			wsA, peerA := dialWS(t, ts.URL, useTLS, "room=lobby&name=MacBook")
+			wsA, peerA, tokenA := dialWS(t, ts.URL, useTLS, "room=lobby&name=MacBook")
 			defer func() { _ = wsA.Close() }()
-			wsB, peerB := dialWS(t, ts.URL, useTLS, "room=lobby&name=iPhone")
+			wsB, peerB, _ := dialWS(t, ts.URL, useTLS, "room=lobby&name=iPhone")
 			defer func() { _ = wsB.Close() }()
-			wsOther, _ := dialWS(t, ts.URL, useTLS, "room=secret-room&name=Other")
+			wsOther, _, _ := dialWS(t, ts.URL, useTLS, "room=secret-room&name=Other")
 			defer func() { _ = wsOther.Close() }()
 
 			// peerA should see peerB join
@@ -154,6 +170,7 @@ func TestEndToEndHTTPAndHTTPS(t *testing.T) {
 				ts.URL+"/api/files?room=lobby&senderId="+peerA+"&maxDownloads=1",
 				&bodyBuf)
 			uploadReq.Header.Set("Content-Type", mw.FormDataContentType())
+			uploadReq.Header.Set("X-Peer-Token", tokenA)
 			upResp, err := httpClient.Do(uploadReq)
 			if err != nil || upResp.StatusCode != http.StatusCreated {
 				t.Fatalf("upload failed: err=%v status=%v", err, upResp)
@@ -218,7 +235,7 @@ func TestEndToEndHTTPAndHTTPS(t *testing.T) {
 
 			// 4. Text snippet test
 			txtBody := strings.NewReader(`{"room":"lobby","senderId":"` + peerA + `","content":"hello lan text"}`)
-			txtResp, err := httpClient.Post(ts.URL+"/api/texts", "application/json", txtBody)
+			txtResp, err := postJSONWithPeer(httpClient, ts.URL+"/api/texts", tokenA, txtBody)
 			if err != nil || txtResp.StatusCode != http.StatusCreated {
 				t.Fatalf("create text failed: %v", err)
 			}
@@ -252,7 +269,7 @@ func TestEndToEndHTTPAndHTTPS(t *testing.T) {
 				"fileSize":     len(pipePayload),
 				"mimeType":     "application/octet-stream",
 			})
-			offerResp, err := httpClient.Post(ts.URL+"/api/pipes", "application/json", bytes.NewReader(offerReqBody))
+			offerResp, err := postJSONWithPeer(httpClient, ts.URL+"/api/pipes", tokenA, bytes.NewReader(offerReqBody))
 			if err != nil || offerResp.StatusCode != http.StatusCreated {
 				t.Fatalf("create pipe failed: %v", err)
 			}
@@ -358,13 +375,13 @@ func TestMultiTargetBroadcastAndConcurrentPipes(t *testing.T) {
 	httpClient := ts.Client()
 
 	// 4 peers in the same lobby: A sends to B & C only; D must see nothing.
-	wsA, peerA := dialWS(t, ts.URL, false, "room=lobby&name=Sender")
+	wsA, peerA, tokenA := dialWS(t, ts.URL, false, "room=lobby&name=Sender")
 	defer func() { _ = wsA.Close() }()
-	wsB, peerB := dialWS(t, ts.URL, false, "room=lobby&name=张三")
+	wsB, peerB, _ := dialWS(t, ts.URL, false, "room=lobby&name=张三")
 	defer func() { _ = wsB.Close() }()
-	wsC, peerC := dialWS(t, ts.URL, false, "room=lobby&name=李四")
+	wsC, peerC, _ := dialWS(t, ts.URL, false, "room=lobby&name=李四")
 	defer func() { _ = wsC.Close() }()
-	wsD, peerD := dialWS(t, ts.URL, false, "room=lobby&name=路人丁")
+	wsD, peerD, tokenD := dialWS(t, ts.URL, false, "room=lobby&name=路人丁")
 	defer func() { _ = wsD.Close() }()
 
 	// Drain initial join frames on D so we can verify D receives NO item_added later.
@@ -384,6 +401,7 @@ func TestMultiTargetBroadcastAndConcurrentPipes(t *testing.T) {
 		&bodyBuf,
 	)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Peer-Token", tokenA)
 	resp, err := httpClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("multi-target upload failed: err=%v resp=%v", err, resp)
@@ -405,8 +423,10 @@ func TestMultiTargetBroadcastAndConcurrentPipes(t *testing.T) {
 	waitForEvent(t, wsB, "item_added")
 	waitForEvent(t, wsC, "item_added")
 
-	// Verify REST listing isolation for D
-	dListResp, err := httpClient.Get(ts.URL + "/api/rooms/lobby/items?peerId=" + peerD)
+	// Verify REST listing isolation for D (even if D tries spoofing peerB without peerB's token)
+	dListReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/rooms/lobby/items?peerId="+peerD, nil)
+	dListReq.Header.Set("X-Peer-Token", tokenD)
+	dListResp, err := httpClient.Do(dListReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +459,7 @@ func TestMultiTargetBroadcastAndConcurrentPipes(t *testing.T) {
 		"targetPeerIds": []string{peerB, peerC},
 		"content":       "only for B and C",
 	})
-	txtResp, err := httpClient.Post(ts.URL+"/api/texts", "application/json", bytes.NewReader(txtBody))
+	txtResp, err := postJSONWithPeer(httpClient, ts.URL+"/api/texts", tokenA, bytes.NewReader(txtBody))
 	if err != nil || txtResp.StatusCode != http.StatusCreated {
 		t.Fatalf("multi-target text failed: %v", err)
 	}
@@ -463,7 +483,7 @@ func TestMultiTargetBroadcastAndConcurrentPipes(t *testing.T) {
 			"fileName":     name,
 			"fileSize":     size,
 		})
-		r, err := httpClient.Post(ts.URL+"/api/pipes", "application/json", bytes.NewReader(b))
+		r, err := postJSONWithPeer(httpClient, ts.URL+"/api/pipes", tokenA, bytes.NewReader(b))
 		if err != nil || r.StatusCode != http.StatusCreated {
 			t.Fatalf("create pipe for %s failed: %v", target, err)
 		}
@@ -563,35 +583,39 @@ func TestWSPeerIDReuseOnReconnect(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Connect with preferred peerId -> server honors it
-	wantedID := "p_aabbccddeeff0011"
-	ws1, gotID1 := dialWS(t, ts.URL, false, "room=lobby&name=Phone&deviceType=mobile&peerId="+wantedID)
-	if gotID1 != wantedID {
-		_ = ws1.Close()
-		t.Fatalf("expected peerId %s, got %s", wantedID, gotID1)
-	}
+	// 1. Initial connection gets a server-assigned peerId + peerToken
+	ws1, gotID1, tok1 := dialWS(t, ts.URL, false, "room=lobby&name=Phone&deviceType=mobile")
 
-	// 2. Concurrent second tab requesting the same active peerId must NOT hijack it
-	wsDup, gotDupID := dialWS(t, ts.URL, false, "room=lobby&name=Phone2&deviceType=mobile&peerId="+wantedID)
+	// 2. Concurrent second tab requesting the same active peerId + token must NOT hijack it
+	wsDup, gotDupID, _ := dialWS(t, ts.URL, false, "room=lobby&name=Phone2&deviceType=mobile&peerId="+gotID1+"&peerToken="+tok1)
 	defer func() { _ = wsDup.Close() }()
-	if gotDupID == wantedID {
+	if gotDupID == gotID1 {
+		_ = ws1.Close()
 		t.Fatalf("duplicate live connection must receive a fresh peerId, got %s", gotDupID)
 	}
 
-	// 3. Close ws1, wait briefly for Unregister, reconnect with same peerId -> reused!
+	// 3. Close ws1, wait briefly for Unregister
 	_ = ws1.Close()
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		if _, online := srv.hub.GetPeer(wantedID); !online {
+		if _, online := srv.hub.GetPeer(gotID1); !online {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	ws2, gotID2 := dialWS(t, ts.URL, false, "room=lobby&name=Phone&deviceType=mobile&peerId="+wantedID)
+	// 4. Attacker attempting to steal gotID1 WITHOUT matching peerToken must receive a fresh ID
+	wsAttacker, attackerID, _ := dialWS(t, ts.URL, false, "room=lobby&name=Evil&peerId="+gotID1+"&peerToken=wrong")
+	defer func() { _ = wsAttacker.Close() }()
+	if attackerID == gotID1 {
+		t.Fatalf("unauthenticated attacker must not hijack peerId %s", gotID1)
+	}
+
+	// 5. Legitimate owner reconnecting with matching peerId + peerToken reuses gotID1!
+	ws2, gotID2, tok2 := dialWS(t, ts.URL, false, "room=lobby&name=Phone&deviceType=mobile&peerId="+gotID1+"&peerToken="+tok1)
 	defer func() { _ = ws2.Close() }()
-	if gotID2 != wantedID {
-		t.Fatalf("expected reconnected peerId %s to be reused, got %s", wantedID, gotID2)
+	if gotID2 != gotID1 || tok2 != tok1 {
+		t.Fatalf("expected authenticated reconnect to reuse peerId %s, got %s", gotID1, gotID2)
 	}
 }
 
@@ -607,9 +631,9 @@ func TestPrivatePickupCodeAndDeleteOwnership(t *testing.T) {
 	defer ts.Close()
 	httpClient := ts.Client()
 
-	wsOwner, ownerID := dialWS(t, ts.URL, false, "room=lobby&name=Owner")
+	wsOwner, ownerID, ownerToken := dialWS(t, ts.URL, false, "room=lobby&name=Owner")
 	defer func() { _ = wsOwner.Close() }()
-	wsOther, otherID := dialWS(t, ts.URL, false, "room=lobby&name=Stranger")
+	wsOther, otherID, otherToken := dialWS(t, ts.URL, false, "room=lobby&name=Stranger")
 	defer func() { _ = wsOther.Close() }()
 	waitForEvent(t, wsOwner, "peer_joined")
 
@@ -627,6 +651,7 @@ func TestPrivatePickupCodeAndDeleteOwnership(t *testing.T) {
 		&buf,
 	)
 	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.Header.Set("X-Peer-Token", ownerToken)
 	upResp, err := httpClient.Do(upReq)
 	if err != nil || upResp.StatusCode != http.StatusCreated {
 		t.Fatalf("private upload failed: err=%v status=%v", err, upResp)
@@ -661,15 +686,28 @@ func TestPrivatePickupCodeAndDeleteOwnership(t *testing.T) {
 		}
 	}
 
-	// Stranger listing shows 0 items; owner listing shows 1 item
-	strangerListResp, _ := httpClient.Get(ts.URL + "/api/rooms/lobby/items?peerId=" + otherID)
+	// Stranger listing with spoofed ?peerId=<ownerID> (NO ownerToken) must see 0 items!
+	spoofListResp, _ := httpClient.Get(ts.URL + "/api/rooms/lobby/items?peerId=" + ownerID)
 	var listOut struct {
 		Items []any `json:"items"`
 	}
-	_ = json.NewDecoder(strangerListResp.Body).Decode(&listOut)
-	_ = strangerListResp.Body.Close()
+	_ = json.NewDecoder(spoofListResp.Body).Decode(&listOut)
+	_ = spoofListResp.Body.Close()
 	if len(listOut.Items) != 0 {
-		t.Fatalf("stranger room listing must be empty, got %d", len(listOut.Items))
+		t.Fatalf("spoofed peerId listing without X-Peer-Token must return 0 private items, got %d", len(listOut.Items))
+	}
+
+	// Owner listing WITH X-Peer-Token sees 1 item
+	ownerListReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/rooms/lobby/items?peerId="+ownerID, nil)
+	ownerListReq.Header.Set("X-Peer-Token", ownerToken)
+	ownerListResp, _ := httpClient.Do(ownerListReq)
+	var ownerList struct {
+		Items []any `json:"items"`
+	}
+	_ = json.NewDecoder(ownerListResp.Body).Decode(&ownerList)
+	_ = ownerListResp.Body.Close()
+	if len(ownerList.Items) != 1 {
+		t.Fatalf("owner with valid X-Peer-Token should see 1 private item, got %d", len(ownerList.Items))
 	}
 
 	// Stranger CAN pick up via code VIP99 and download the file
@@ -685,19 +723,19 @@ func TestPrivatePickupCodeAndDeleteOwnership(t *testing.T) {
 
 	// Duplicate custom code returns 409 Conflict
 	dupText := strings.NewReader(`{"room":"lobby","senderId":"` + otherID + `","visibility":"code","code":"VIP99","content":"hi"}`)
-	dupResp, err := httpClient.Post(ts.URL+"/api/texts", "application/json", dupText)
+	dupResp, err := postJSONWithPeer(httpClient, ts.URL+"/api/texts", otherToken, dupText)
 	if err != nil || dupResp.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 on duplicate code, got err=%v resp=%v", err, dupResp)
 	}
 	_ = dupResp.Body.Close()
 
-	// Stranger cannot delete owner's file (403 Forbidden)
-	badDelReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/files/"+created.ID+"?room=lobby&peerId="+otherID, nil)
-	badDelResp, err := httpClient.Do(badDelReq)
-	if err != nil || badDelResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for stranger delete, got err=%v status=%v", err, badDelResp)
+	// Stranger spoofing ?peerId=<ownerID> WITHOUT ownerToken MUST receive 403 Forbidden!
+	spoofDelReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/files/"+created.ID+"?room=lobby&peerId="+ownerID, nil)
+	spoofDelResp, err := httpClient.Do(spoofDelReq)
+	if err != nil || spoofDelResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for spoofed peerId delete, got err=%v status=%v", err, spoofDelResp)
 	}
-	_ = badDelResp.Body.Close()
+	_ = spoofDelResp.Body.Close()
 
 	// Owner CAN delete using X-Delete-Token (200 OK)
 	okDelReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/files/"+created.ID+"?room=lobby", nil)
@@ -721,16 +759,17 @@ func TestRenameSyncsExistingTempItems(t *testing.T) {
 	defer ts.Close()
 	httpClient := ts.Client()
 
-	wsA, peerA := dialWS(t, ts.URL, false, "room=lobby&name=666")
+	wsA, peerA, tokenA := dialWS(t, ts.URL, false, "room=lobby&name=666")
 	defer func() { _ = wsA.Close() }()
-	wsB, peerB := dialWS(t, ts.URL, false, "room=lobby&name=Bob")
+	wsB, peerB, _ := dialWS(t, ts.URL, false, "room=lobby&name=Bob")
 	defer func() { _ = wsB.Close() }()
 	waitForEvent(t, wsA, "peer_joined")
 
 	// Peer A creates a text item while named "666"
-	resp, err := httpClient.Post(
+	resp, err := postJSONWithPeer(
+		httpClient,
 		ts.URL+"/api/texts",
-		"application/json",
+		tokenA,
 		strings.NewReader(`{"room":"lobby","senderId":"`+peerA+`","senderName":"666","targetPeerIds":["`+peerB+`"],"content":"hello"}`),
 	)
 	if err != nil || resp.StatusCode != http.StatusCreated {
@@ -770,5 +809,82 @@ func TestRenameSyncsExistingTempItems(t *testing.T) {
 	if item.SenderName != "张三" || len(item.TargetPeerNames) != 1 || item.TargetPeerNames[0] != "李四" {
 		t.Fatalf("expected synced names sender=张三 target=[李四], got %+v", item)
 	}
+}
+
+func TestSecurityP0OriginAndPipeImpersonationBlocked(t *testing.T) {
+	cfg := newTestConfig(t)
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	httpClient := ts.Client()
+
+	// 1. Cross-origin WebSocket must be rejected (B-P0-4)
+	wsURL := strings.Replace(ts.URL, "http://", "ws://", 1) + "/api/ws?room=lobby"
+	_, resp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{"https://evil.example.com"}})
+	if err == nil {
+		t.Fatalf("expected cross-origin WS to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin WS, got resp=%v err=%v", resp, err)
+	}
+
+	// 2. Non-JSON Content-Type on JSON endpoints must return 415 (B-P0-4)
+	wsA, peerA, tokenA := dialWS(t, ts.URL, false, "room=lobby&name=Alice")
+	defer func() { _ = wsA.Close() }()
+	wsB, peerB, tokenB := dialWS(t, ts.URL, false, "room=lobby&name=Bob")
+	defer func() { _ = wsB.Close() }()
+	waitForEvent(t, wsA, "peer_joined")
+
+	badCTReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/texts", strings.NewReader(`{"room":"lobby","content":"x"}`))
+	badCTReq.Header.Set("Content-Type", "text/plain")
+	badCTResp, err := httpClient.Do(badCTReq)
+	if err != nil || badCTResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on text/plain POST /api/texts, got err=%v resp=%v", err, badCTResp)
+	}
+	_ = badCTResp.Body.Close()
+
+	// 3. Cross-origin POST with evil Origin must return 403 (B-P0-4)
+	evilPost, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/texts", strings.NewReader(`{"room":"lobby","content":"x"}`))
+	evilPost.Header.Set("Content-Type", "application/json")
+	evilPost.Header.Set("Origin", "https://evil.example.com")
+	evilResp, err := httpClient.Do(evilPost)
+	if err != nil || evilResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin POST, got err=%v resp=%v", err, evilResp)
+	}
+	_ = evilResp.Body.Close()
+
+	// 4. Pipe sender impersonation (Bob tries creating pipe pretending to be Alice) -> 403 (B-P0-3)
+	spoofOffer, _ := json.Marshal(map[string]any{
+		"room": "lobby", "senderId": peerA, "targetPeerId": peerB, "fileName": "evil.exe", "fileSize": 10,
+	})
+	spoofResp, err := postJSONWithPeer(httpClient, ts.URL+"/api/pipes", tokenB, bytes.NewReader(spoofOffer))
+	if err != nil || spoofResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on pipe impersonation, got err=%v resp=%v", err, spoofResp)
+	}
+	_ = spoofResp.Body.Close()
+
+	// 5. Legitimate offer created by Alice cannot be cancelled with empty peerId or missing token (B-P0-3)
+	okOfferResp, err := postJSONWithPeer(httpClient, ts.URL+"/api/pipes", tokenA, bytes.NewReader(spoofOffer))
+	if err != nil || okOfferResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on valid pipe offer, got err=%v resp=%v", err, okOfferResp)
+	}
+	var created struct {
+		Pipe struct {
+			ID string `json:"id"`
+		} `json:"pipe"`
+	}
+	_ = json.NewDecoder(okOfferResp.Body).Decode(&created)
+	_ = okOfferResp.Body.Close()
+
+	emptyCancelResp, err := postJSONWithPeer(httpClient, ts.URL+"/api/pipes/"+created.Pipe.ID+"/cancel", "", strings.NewReader(`{}`))
+	if err != nil || emptyCancelResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on empty peerId cancel, got err=%v resp=%v", err, emptyCancelResp)
+	}
+	_ = emptyCancelResp.Body.Close()
 }
 

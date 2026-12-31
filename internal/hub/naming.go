@@ -23,8 +23,19 @@ var nouns = []string{
 // GeneratePeerID returns a random unique peer identifier.
 func GeneratePeerID() string {
 	var b [8]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed generating peer id: %v", err))
+	}
 	return "p_" + hex.EncodeToString(b[:])
+}
+
+// GeneratePeerToken returns a 256-bit cryptographically random session token for a peer.
+func GeneratePeerToken() string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed generating peer token: %v", err))
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // SanitizePeerID validates an optional client-requested peer ID (format: p_<12..32 lowercase hex>).

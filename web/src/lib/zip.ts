@@ -10,6 +10,10 @@ export interface ZipInputEntry {
   size: number;
 }
 
+export const ZIP32_MAX_BYTES = 0xfffffffe;
+export const MOBILE_ZIP_MAX_BYTES = 200 * 1024 * 1024;
+export const DESKTOP_ZIP_MAX_BYTES = 512 * 1024 * 1024;
+
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -76,6 +80,9 @@ function dosDateTime(now: Date): { dosTime: number; dosDate: number } {
 }
 
 export function buildZipBlob(entries: ZipInputEntry[]): Blob {
+  if (entries.length > 0xffff) {
+    throw new Error('文件数量超过标准 ZIP 上限（65535 个），请改用逐个接收原文件');
+  }
   const encoder = new TextEncoder();
   const usedLower = new Set<string>();
   const { dosTime, dosDate } = dosDateTime(new Date());
@@ -86,10 +93,22 @@ export function buildZipBlob(entries: ZipInputEntry[]): Blob {
   let centralSize = 0;
 
   for (const entry of entries) {
+    if (!Number.isFinite(entry.size) || entry.size < 0 || entry.size > ZIP32_MAX_BYTES) {
+      throw new Error(`文件“${entry.name}”超出标准 ZIP 体积上限，请改用逐个接收原文件`);
+    }
     const safeName = deduplicateName(entry.name, usedLower);
     const nameBytes = encoder.encode(safeName);
+    if (nameBytes.length > 0xffff) {
+      throw new Error(`文件名过长无法打包，请改用逐个接收原文件`);
+    }
+    const nextOffset = offset + 30 + nameBytes.length + entry.size;
+    const nextCentralSize = centralSize + 46 + nameBytes.length;
+    if (nextOffset > ZIP32_MAX_BYTES || nextCentralSize > ZIP32_MAX_BYTES) {
+      throw new Error('所选文件总大小超出标准 ZIP 4GB 上限，请改用逐个接收原文件');
+    }
+
     const crc = crc32Chunks(entry.chunks);
-    const size = entry.size >>> 0;
+    const size = entry.size;
 
     // Local File Header (30 bytes + filename)
     const lfh = new ArrayBuffer(30);
@@ -133,8 +152,12 @@ export function buildZipBlob(entries: ZipInputEntry[]): Blob {
     cv.setUint32(42, offset >>> 0, true); // Local header offset
 
     centralParts.push(cdfh, nameBytes);
-    centralSize += 46 + nameBytes.length;
-    offset += 30 + nameBytes.length + size;
+    centralSize = nextCentralSize;
+    offset = nextOffset;
+  }
+
+  if (offset > ZIP32_MAX_BYTES || centralSize > ZIP32_MAX_BYTES) {
+    throw new Error('打包结果超出标准 ZIP 4GB 上限，请改用逐个接收原文件');
   }
 
   // End of Central Directory Record (22 bytes)

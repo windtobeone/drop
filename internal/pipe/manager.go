@@ -224,7 +224,7 @@ func (m *Manager) Cancel(id, peerID string) error {
 	}
 
 	sess.mu.Lock()
-	if peerID != "" && sess.offer.SenderID != peerID && sess.offer.TargetPeerID != peerID {
+	if peerID == "" || (sess.offer.SenderID != peerID && sess.offer.TargetPeerID != peerID) {
 		sess.mu.Unlock()
 		return ErrForbidden
 	}

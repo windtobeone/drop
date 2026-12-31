@@ -23,6 +23,7 @@ import {
   fetchServerInfo,
   lookupByCode,
   rejectPipeOffer,
+  setActivePeerToken,
   streamPipeChunks,
   streamPipeDownload,
   streamPipeUpload,
@@ -55,6 +56,7 @@ const LS_MODE_KEY = 'drop.transferMode';
 const LS_VISIBILITY_KEY = 'drop.composerVisibility';
 const LS_DELETE_TOKENS_KEY = 'drop.deleteTokens';
 const SS_PEER_ID_KEY = 'drop.tabPeerId';
+const SS_PEER_TOKEN_KEY = 'drop.tabPeerToken';
 
 function loadDeleteTokens(): Record<string, string> {
   try {
@@ -169,6 +171,7 @@ export default function App() {
   const [uploadTasks, setUploadTasks] = useState<TempUploadTask[]>([]);
   const [batchMode, setBatchMode] = useState<'zip' | 'sequential' | null>(null);
   const [batchZip, setBatchZip] = useState<BatchZipResult | null>(null);
+  const [batchZipError, setBatchZipError] = useState<string | null>(null);
   const [textTargetPeers, setTextTargetPeers] = useState<PeerInfo[]>([]);
   const [pickupItem, setPickupItem] = useState<TempItem | null>(null);
   const [createdPrivateItem, setCreatedPrivateItem] = useState<TempItem | null>(null);
@@ -215,6 +218,7 @@ export default function App() {
       batchZipUrlRef.current = null;
     }
     setBatchZip(null);
+    setBatchZipError(null);
   }, []);
 
   const notify = useCallback((message: string, variant: ToastVariant = 'info') => {
@@ -395,6 +399,7 @@ export default function App() {
   useEffect(() => {
     const savedName = window.localStorage.getItem(LS_NAME_KEY) || '';
     const savedPeerId = window.sessionStorage.getItem(SS_PEER_ID_KEY) || undefined;
+    const savedPeerToken = window.sessionStorage.getItem(SS_PEER_TOKEN_KEY) || undefined;
     const deviceType = detectLocalDeviceType();
 
     const client = new DropWSClient({
@@ -402,13 +407,18 @@ export default function App() {
       name: savedName,
       deviceType,
       peerId: savedPeerId,
+      peerToken: savedPeerToken,
       onStateChange: setWsState,
       onEvent: (type, rawPayload) => {
         switch (type) {
           case 'welcome': {
             const p = rawPayload as WelcomePayload;
             window.sessionStorage.setItem(SS_PEER_ID_KEY, p.self.id);
-            client.setPeerId(p.self.id);
+            if (p.peerToken) {
+              window.sessionStorage.setItem(SS_PEER_TOKEN_KEY, p.peerToken);
+              setActivePeerToken(p.peerToken);
+            }
+            client.setPeerIdentity(p.self.id, p.peerToken);
             selfRef.current = p.self;
             peersRef.current = p.peers || [];
             setSelf(p.self);
@@ -1209,18 +1219,25 @@ export default function App() {
 
         if (!batchCancelledRef.current && zipEntries.length > 0) {
           const packedCount = zipEntries.length;
-          const zipBlob = buildZipBlob(zipEntries);
-          zipEntries.length = 0; // release chunk references promptly
-          const zipUrl = URL.createObjectURL(zipBlob);
-          const zipFileName = buildBatchZipFileName(packedCount);
-          batchZipUrlRef.current = zipUrl;
-          setBatchZip({
-            url: zipUrl,
-            fileName: zipFileName,
-            count: packedCount,
-            totalBytes: totalPackedBytes,
-          });
-          triggerBlobSave(zipUrl, zipFileName);
+          try {
+            const zipBlob = buildZipBlob(zipEntries);
+            const zipUrl = URL.createObjectURL(zipBlob);
+            const zipFileName = buildBatchZipFileName(packedCount);
+            batchZipUrlRef.current = zipUrl;
+            setBatchZip({
+              url: zipUrl,
+              fileName: zipFileName,
+              count: packedCount,
+              totalBytes: totalPackedBytes,
+            });
+            triggerBlobSave(zipUrl, zipFileName);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '浏览器内存不足或打包异常';
+            setBatchZipError(msg);
+            notify(`ZIP 打包失败：${msg}`, 'destructive');
+          } finally {
+            zipEntries.length = 0; // release chunk references promptly
+          }
         }
         return;
       }
@@ -1302,7 +1319,7 @@ export default function App() {
         }
       });
     },
-    [clearBatchZip]
+    [clearBatchZip, notify]
   );
 
   const handleRejectBatch = useCallback(
@@ -1318,7 +1335,7 @@ export default function App() {
           .map((t) => rejectPipeOffer(t.id, selfId))
       );
     },
-    [clearBatchZip]
+    [clearBatchZip, notify]
   );
 
   const handleCancelBatch = useCallback(
@@ -1471,6 +1488,7 @@ export default function App() {
         isMobileDevice={(self?.deviceType || detectLocalDeviceType()) !== 'desktop'}
         batchMode={batchMode}
         batchZip={batchZip}
+        batchZipError={batchZipError}
         onAcceptPipe={handleAcceptPipe}
         onRejectPipe={(task) => void handleRejectPipe(task)}
         onCancelPipe={(task) => void handleCancelPipe(task)}

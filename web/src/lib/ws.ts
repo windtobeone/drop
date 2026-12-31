@@ -10,6 +10,7 @@ export interface DropWSOptions {
   name: string;
   deviceType: string;
   peerId?: string;
+  peerToken?: string;
   onStateChange: (state: WSState) => void;
   onEvent: (type: string, payload: unknown) => void;
 }
@@ -38,6 +39,7 @@ export class DropWSClient {
     if (this.opts.name) params.set('name', this.opts.name);
     if (this.opts.deviceType) params.set('deviceType', this.opts.deviceType);
     if (this.opts.peerId) params.set('peerId', this.opts.peerId);
+    if (this.opts.peerToken) params.set('peerToken', this.opts.peerToken);
     return `${proto}//${window.location.host}/api/ws?${params.toString()}`;
   }
 
@@ -140,8 +142,11 @@ export class DropWSClient {
     for (const fn of list) fn(ok);
   }
 
-  public setPeerId(peerId: string): void {
+  public setPeerIdentity(peerId: string, peerToken?: string): void {
     this.opts.peerId = peerId;
+    if (peerToken) {
+      this.opts.peerToken = peerToken;
+    }
   }
 
   public markWelcomeReceived(): void {

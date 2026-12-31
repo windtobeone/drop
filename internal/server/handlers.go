@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -20,13 +21,44 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-var wsUpgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
-		// Drop is a cookie-free, auth-free LAN utility; allow HTTP/HTTPS and reverse-proxy origins.
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
 		return true
-	},
+	}
+	originURL, err := url.Parse(origin)
+	if err != nil || originURL.Host == "" {
+		return false
+	}
+	if strings.EqualFold(originURL.Host, r.Host) {
+		return true
+	}
+	if s.cfg.PublicURL != "" {
+		if pubURL, err := url.Parse(s.cfg.PublicURL); err == nil && pubURL.Host != "" {
+			if strings.EqualFold(originURL.Host, pubURL.Host) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) peerTokenFromRequest(r *http.Request) string {
+	return strings.TrimSpace(r.Header.Get("X-Peer-Token"))
+}
+
+func (s *Server) verifyPeerAuth(r *http.Request, peerID string) bool {
+	return s.hub.VerifyPeerToken(peerID, s.peerTokenFromRequest(r))
+}
+
+func requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "请求头 Content-Type 必须为 application/json")
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -50,7 +82,12 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     s.isAllowedOrigin,
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -60,16 +97,18 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	name := q.Get("name")
 	deviceType := q.Get("deviceType")
 	preferredPeerID := q.Get("peerId")
+	preferredPeerToken := q.Get("peerToken")
 
-	client, peers := s.hub.Register(conn, room, name, deviceType, r.UserAgent(), preferredPeerID)
+	client, peers := s.hub.Register(conn, room, name, deviceType, r.UserAgent(), preferredPeerID, preferredPeerToken)
 	self := client.Info()
 	items := s.store.ListVisible(room, self.ID)
 	used, max := s.store.StorageUsage()
 
 	s.hub.SendWelcome(client, map[string]any{
-		"self":  self,
-		"peers": peers,
-		"items": items,
+		"self":      self,
+		"peerToken": client.PeerToken(),
+		"peers":     peers,
+		"items":     items,
 		"storage": map[string]int64{
 			"used": used,
 			"max":  max,
@@ -80,8 +119,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListRoomItems(w http.ResponseWriter, r *http.Request) {
 	room := hub.NormalizeRoom(r.PathValue("room"))
-	peerID := strings.TrimSpace(r.URL.Query().Get("peerId"))
-	items := s.store.ListVisible(room, peerID)
+	requestedPeerID := strings.TrimSpace(r.URL.Query().Get("peerId"))
+	verifiedPeerID := ""
+	if requestedPeerID != "" && s.verifyPeerAuth(r, requestedPeerID) {
+		verifiedPeerID = requestedPeerID
+	}
+	items := s.store.ListVisible(room, verifiedPeerID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items": items,
 	})
@@ -109,6 +152,11 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "CODE_IN_USE", "该取件码已被占用，请更换或留空自动生成")
 			return
 		}
+	}
+
+	if senderID != "" && !s.verifyPeerAuth(r, senderID) {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "发送方身份令牌无效或已过期")
+		return
 	}
 
 	if senderName == "" && senderID != "" {
@@ -231,6 +279,11 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if fileName == "" {
 		fileName = "unnamed-file"
+	}
+
+	if senderID != "" && !s.verifyPeerAuth(r, senderID) {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "发送方身份令牌无效或已过期")
+		return
 	}
 
 	if len(targetIDs) == 0 && (targetPeerID != "" || len(rawTargetPeerIDs) > 0) {
@@ -363,9 +416,13 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	if deleteToken == "" {
 		deleteToken = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
-	peerID := strings.TrimSpace(r.URL.Query().Get("peerId"))
+	requestedPeerID := strings.TrimSpace(r.URL.Query().Get("peerId"))
+	verifiedPeerID := ""
+	if requestedPeerID != "" && s.verifyPeerAuth(r, requestedPeerID) {
+		verifiedPeerID = requestedPeerID
+	}
 
-	if err := s.store.Delete(id, room, deleteToken, peerID); err != nil {
+	if err := s.store.Delete(id, room, deleteToken, verifiedPeerID); err != nil {
 		if errors.Is(err, storage.ErrForbidden) {
 			writeError(w, http.StatusForbidden, "FORBIDDEN", "仅发送者本人可销毁该暂存条目")
 			return
@@ -380,6 +437,9 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
+	if !requireJSONContentType(w, r) {
+		return
+	}
 	var body struct {
 		Room          string   `json:"room"`
 		SenderID      string   `json:"senderId"`
@@ -397,9 +457,14 @@ func (s *Server) handleCreateText(w http.ResponseWriter, r *http.Request) {
 	}
 
 	room := hub.NormalizeRoom(body.Room)
+	senderID := strings.TrimSpace(body.SenderID)
+	if senderID != "" && !s.verifyPeerAuth(r, senderID) {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "发送方身份令牌无效或已过期")
+		return
+	}
 	senderName := hub.SanitizeDisplayName(body.SenderName)
-	if senderName == "" && body.SenderID != "" {
-		if p, ok := s.hub.GetPeer(body.SenderID); ok {
+	if senderName == "" && senderID != "" {
+		if p, ok := s.hub.GetPeer(senderID); ok {
 			senderName = p.DisplayName
 		}
 	}
@@ -469,6 +534,9 @@ func (s *Server) handleLookupCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreatePipe(w http.ResponseWriter, r *http.Request) {
+	if !requireJSONContentType(w, r) {
+		return
+	}
 	var body struct {
 		Room         string `json:"room"`
 		SenderID     string `json:"senderId"`
@@ -498,6 +566,10 @@ func (s *Server) handleCreatePipe(w http.ResponseWriter, r *http.Request) {
 	sender, ok := s.hub.GetPeer(senderID)
 	if !ok || sender.Room != room {
 		writeError(w, http.StatusBadRequest, "SENDER_OFFLINE", "发送方未连接房间 WebSocket")
+		return
+	}
+	if !s.verifyPeerAuth(r, senderID) {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "发送方身份令牌无效")
 		return
 	}
 	target, ok := s.hub.GetPeer(targetPeerID)
@@ -544,13 +616,24 @@ func (s *Server) handleCreatePipe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRejectPipe(w http.ResponseWriter, r *http.Request) {
+	if !requireJSONContentType(w, r) {
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
 		PeerID string `json:"peerId"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "请求体格式无效")
+		return
+	}
+	peerID := strings.TrimSpace(body.PeerID)
+	if !s.verifyPeerAuth(r, peerID) {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "身份令牌无效，无权拒绝该直通会话")
+		return
+	}
 
-	err := s.pipes.Reject(id, strings.TrimSpace(body.PeerID))
+	err := s.pipes.Reject(id, peerID)
 	if err != nil {
 		switch {
 		case errors.Is(err, pipe.ErrNotFound):
@@ -566,13 +649,24 @@ func (s *Server) handleRejectPipe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelPipe(w http.ResponseWriter, r *http.Request) {
+	if !requireJSONContentType(w, r) {
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
 		PeerID string `json:"peerId"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "请求体格式无效")
+		return
+	}
+	peerID := strings.TrimSpace(body.PeerID)
+	if !s.verifyPeerAuth(r, peerID) {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "身份令牌无效，无权取消该直通会话")
+		return
+	}
 
-	err := s.pipes.Cancel(id, strings.TrimSpace(body.PeerID))
+	err := s.pipes.Cancel(id, peerID)
 	if err != nil {
 		switch {
 		case errors.Is(err, pipe.ErrNotFound):

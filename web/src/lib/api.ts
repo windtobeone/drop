@@ -1,5 +1,18 @@
 import type { ApiErrorBody, PipeOffer, ServerConfigInfo, TempItem } from '../types/api';
 
+let activePeerToken = '';
+
+export function setActivePeerToken(token: string): void {
+  activePeerToken = token;
+}
+
+function peerAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  if (activePeerToken) {
+    return { ...extra, 'X-Peer-Token': activePeerToken };
+  }
+  return extra;
+}
+
 export class ApiError extends Error {
   code?: string;
   status: number;
@@ -73,6 +86,9 @@ export function uploadTempFile(opts: UploadFileOptions): UploadTaskHandle {
 
   const promise = new Promise<TempItem>((resolve, reject) => {
     xhr.open('POST', `/api/files?${params.toString()}`);
+    if (activePeerToken) {
+      xhr.setRequestHeader('X-Peer-Token', activePeerToken);
+    }
 
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && opts.onProgress) {
@@ -120,8 +136,7 @@ export async function deleteTempItem(
   const params = new URLSearchParams();
   params.set('room', room);
   if (peerId) params.set('peerId', peerId);
-  const headers: Record<string, string> = {};
-  if (deleteToken) headers['X-Delete-Token'] = deleteToken;
+  const headers = peerAuthHeaders(deleteToken ? { 'X-Delete-Token': deleteToken } : {});
   const res = await fetch(`/api/files/${encodeURIComponent(id)}?${params.toString()}`, {
     method: 'DELETE',
     headers,
@@ -144,7 +159,7 @@ export async function createTextSnippet(input: {
 }): Promise<TempItem> {
   const res = await fetch('/api/texts', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: peerAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(input),
   });
   if (!res.ok) {
@@ -174,7 +189,7 @@ export async function createPipeOffer(input: {
 }): Promise<{ pipe: PipeOffer; uploadToken: string }> {
   const res = await fetch('/api/pipes', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: peerAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(input),
   });
   if (!res.ok) {
@@ -186,7 +201,7 @@ export async function createPipeOffer(input: {
 export async function rejectPipeOffer(id: string, peerId: string): Promise<void> {
   const res = await fetch(`/api/pipes/${encodeURIComponent(id)}/reject`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: peerAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ peerId }),
   });
   if (!res.ok) {
@@ -197,7 +212,7 @@ export async function rejectPipeOffer(id: string, peerId: string): Promise<void>
 export async function cancelPipeSession(id: string, peerId: string): Promise<void> {
   const res = await fetch(`/api/pipes/${encodeURIComponent(id)}/cancel`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: peerAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ peerId }),
   });
   if (!res.ok && res.status !== 404) {
@@ -393,15 +408,16 @@ export function streamPipeChunks(
 export function streamPipeDownload(
   downloadUrl: string,
   fileName: string,
-  mimeType: string,
+  _mimeType: string,
   expectedSize: number,
   onProgress?: (loaded: number, total: number) => void
 ): PipeDownloadHandle {
   const chunkHandle = streamPipeChunks(downloadUrl, expectedSize, onProgress);
 
   const promise = chunkHandle.promise.then(({ chunks, bytesTransferred }) => {
+    // Always force application/octet-stream to prevent same-origin HTML/SVG execution via blob: URLs.
     const blob = new Blob(chunks, {
-      type: mimeType || 'application/octet-stream',
+      type: 'application/octet-stream',
     });
     const blobUrl = URL.createObjectURL(blob);
     triggerBlobSave(blobUrl, fileName);

@@ -10,14 +10,14 @@
 每次向 `main` 分支推送代码或打 `vX.Y.Z` 版本标签时，GitHub Actions（`.github/workflows/release.yml`）会自动执行以下闭环：
 
 1. **质量门禁（`test`）**：运行 Go `go vet ./...`、`go test -race -count=1 ./...` 及前端 `tsc --noEmit && vite build`，全部通过才进入发布阶段。
-2. **多架构 Docker 镜像（`docker`）**：构建 `linux/amd64` + `linux/arm64` 极简 Alpine 镜像（约 20~25 MB，非 root 运行），推送至：
-   - `ghcr.io/windtobeone/drop:latest`（每次 `main` 更新）
+2. **多架构 Docker 镜像（`docker`）**：构建 `linux/amd64` + `linux/arm64` 极简 Alpine 镜像（约 20~25 MB，非 root `1000:1000` 运行），推送至：
+   - `ghcr.io/windtobeone/drop:latest`（每次 `main` 或正式稳定 `vX.Y.Z` 更新，预发布 RC 标签不覆写）
    - `ghcr.io/windtobeone/drop:sha-<7位提交号>`（用于精确回滚）
-   - `ghcr.io/windtobeone/drop:v1.0.0` / `:1.0`（推送 `v*` 标签时生成）
+   - `ghcr.io/windtobeone/drop:v1.0.0` / `:1.0.0` / `:1.0`（推送 `v*` 标签时生成）
 3. **多架构单二进制包（`release-binaries`）**：静态编译并发布至 GitHub Releases，附带 `SHA256SUMS`：
-   - `drop-linux-amd64`
-   - `drop-linux-arm64`
-   - `SHA256SUMS`
+   - `main` 推送自动更新 `edge` 滚动预发布 Release（不覆盖稳定版 `/releases/latest`）；
+   - `vX.Y.Z` 正式 Tag 创建不可变稳定版 Release（成为 `/releases/latest`）；
+   - 产物：`drop-linux-amd64`、`drop-linux-arm64`、`SHA256SUMS`。
 
 > [!IMPORTANT]
 > **首次推送后必做 1 次检查（GHCR 公开权限）**  
@@ -126,7 +126,7 @@ curl -fsSL https://raw.githubusercontent.com/windtobeone/drop/main/scripts/insta
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `DROP_VERSION` | `latest` | 指定版本（如 `v1.0.0` 或滚动最新 `latest`） |
+| `DROP_VERSION` | `latest` | 指定版本：`latest`（优先最新稳定 `vX.Y.Z`，尚未发版时自动回退 `edge`）、`edge`（始终跟进 `main` 最新构建）或指定 `v1.0.0` |
 | `DROP_PORT` | `8080` | 监听端口（写入 `DROP_ADDR=:<端口>`） |
 | `DROP_PUBLIC_URL` | 空 | 二维码外部访问基准地址（如 `http://10.0.0.20:8090` 或 `https://drop.example.com`） |
 | `DROP_DATA_DIR` | `/var/tmp/drop` | 临时文件目录 |
@@ -260,3 +260,4 @@ curl -fsS http://127.0.0.1:8090/api/info
 | 经 Nginx 代理后大文件上传报 `413` 或进度卡住 | 检查 Nginx 是否配置了 `client_max_body_size 0;`、`proxy_request_buffering off;`、`proxy_buffering off;` |
 | 雷达一直显示“重连中” | 检查反向代理是否透传了 WebSocket 头 `Upgrade` 与 `Connection "upgrade"` |
 | 服务重启后旧暂存文件消失 | 属预期安全行为（`DROP_CLEAN_ON_START=true` 防止临时盘垃圾堆积）；如确需重启保留可设为 `false` |
+

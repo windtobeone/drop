@@ -69,6 +69,7 @@ export interface StorageUsage {
 
 export interface WelcomePayload {
   self: PeerInfo;
+  peerToken?: string;
   peers: PeerInfo[];
   items: TempItem[];
   storage: StorageUsage;

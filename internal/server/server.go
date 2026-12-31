@@ -182,6 +182,15 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
+
+		// Enforce same-origin Origin check on state-changing HTTP methods (prevents cross-site simple-POST mutations).
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodPatch {
+			if !s.isAllowedOrigin(r) {
+				writeError(w, http.StatusForbidden, "ORIGIN_FORBIDDEN", "拒绝来自非同源站点的写操作请求")
+				return
+			}
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }

@@ -13,7 +13,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { PeerInfo, PipeOffer, TempItem } from '../types/api';
-import { MOBILE_PIPE_MAX_BYTES } from '../lib/api';
+import { DESKTOP_ZIP_MAX_BYTES, MOBILE_ZIP_MAX_BYTES } from '../lib/zip';
 import { formatBytes, formatSpeed } from '../lib/format';
 import { HigDialog } from './HigDialog';
 
@@ -66,6 +66,7 @@ interface TransferModalProps {
   isMobileDevice: boolean;
   batchMode: 'zip' | 'sequential' | null;
   batchZip: BatchZipResult | null;
+  batchZipError: string | null;
   onAcceptPipe: (task: ActivePipeTask) => void;
   onRejectPipe: (task: ActivePipeTask) => void;
   onCancelPipe: (task: ActivePipeTask) => void;
@@ -104,6 +105,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   isMobileDevice,
   batchMode,
   batchZip,
+  batchZipError,
   onAcceptPipe,
   onRejectPipe,
   onCancelPipe,
@@ -165,6 +167,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   const allBatchSelected =
     waitingBatchTasks.length > 0 && selectedBatchTasks.length === waitingBatchTasks.length;
   const selectedTotalBytes = selectedBatchTasks.reduce((sum, t) => sum + t.offer.fileSize, 0);
+  const zipMaxBytes = isMobileDevice ? MOBILE_ZIP_MAX_BYTES : DESKTOP_ZIP_MAX_BYTES;
+  const zipExceedsLimit = selectedTotalBytes > zipMaxBytes;
 
   const batchTotalBytes = activeBatch.reduce((sum, t) => sum + t.totalBytes, 0);
   const batchTransferredBytes = activeBatch.reduce(
@@ -369,6 +373,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                   <a
                     href={activeSingle.savedBlobUrl}
                     download={activeSingle.offer.fileName}
+                    rel="noopener noreferrer"
                     className="hig-btn"
                     data-variant="primary"
                     data-size="md"
@@ -489,11 +494,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
         footer={
           isBatchView ? (
             batchPhase === 'select' ? (
-              isMobileDevice ? (
+              isMobileDevice && !zipExceedsLimit ? (
                 <>
                   <button
                     type="button"
-                    disabled={selectedBatchTasks.length === 0}
+                    disabled={selectedBatchTasks.length === 0 || zipExceedsLimit}
                     onClick={() => onAcceptBatch(selectedBatchTasks, unselectedBatchTasks, 'zip')}
                     className="hig-btn"
                     data-variant="primary"
@@ -542,7 +547,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={selectedBatchTasks.length === 0}
+                    disabled={selectedBatchTasks.length === 0 || zipExceedsLimit}
                     onClick={() => onAcceptBatch(selectedBatchTasks, unselectedBatchTasks, 'zip')}
                     className="hig-btn"
                     data-variant="secondary"
@@ -578,6 +583,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                   <a
                     href={batchZip.url}
                     download={batchZip.fileName}
+                    rel="noopener noreferrer"
                     className="hig-btn"
                     data-variant="primary"
                     data-size="md"
@@ -707,6 +713,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                             <a
                               href={task.savedBlobUrl}
                               download={task.offer.fileName}
+                              rel="noopener noreferrer"
                               className="hig-btn"
                               data-variant="secondary"
                               data-size="sm"
@@ -725,36 +732,46 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               })}
             </div>
 
-            {batchPhase === 'select' && isMobileDevice && selectedTotalBytes > MOBILE_PIPE_MAX_BYTES && (
+            {batchPhase === 'select' && zipExceedsLimit && (
               <div className="hig-caption text-warning-text">
-                所选总大小超过 200 MB；若手机内存紧张，可点击「逐个接收原文件」分批保存。
+                所选总大小超过内存打包安全上限（{formatBytes(zipMaxBytes)}），已禁用 ZIP 打包，请直接点击「接收所选文件」逐个保存原文件。
               </div>
             )}
 
             {batchPhase === 'done' && (
               <div
                 className="hig-banner"
-                data-variant={batchCompletedCount > 0 ? 'success' : 'destructive'}
+                data-variant={
+                  batchZipError || (batchMode === 'zip' && !batchZip) || batchCompletedCount === 0
+                    ? 'destructive'
+                    : 'success'
+                }
               >
                 <span
                   className={`inline-flex items-center gap-2 hig-caption font-medium ${
-                    batchCompletedCount > 0 ? 'text-success-text' : 'text-destructive-text'
+                    batchZipError || (batchMode === 'zip' && !batchZip) || batchCompletedCount === 0
+                      ? 'text-destructive-text'
+                      : 'text-success-text'
                   }`}
                 >
-                  {batchCompletedCount > 0 ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  ) : (
+                  {batchZipError || (batchMode === 'zip' && !batchZip) || batchCompletedCount === 0 ? (
                     <XCircle className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
                   )}
-                  {batchZip
-                    ? `已将 ${batchZip.count} 个文件打包为 ${batchZip.fileName} 并触发保存${
-                        batchFailedCount > 0 ? `（另有 ${batchFailedCount} 个失败）` : ''
-                      }；若浏览器未自动下载，请点击下方「重新保存 ZIP」`
-                    : batchCompletedCount > 0
-                      ? `已完成 ${batchCompletedCount} 个文件直通保存${
-                          batchFailedCount > 0 ? `（${batchFailedCount} 个失败）` : ''
-                        }；若个别文件被拦截，可点击对应行右侧「保存」`
-                      : '批量直通接收未完成，请重试'}
+                  {batchZipError
+                    ? `ZIP 打包失败：${batchZipError}`
+                    : batchMode === 'zip' && !batchZip
+                      ? '批量 ZIP 打包未能生成文件，请重试或改用逐个接收原文件'
+                      : batchZip
+                        ? `已将 ${batchZip.count} 个文件打包为 ${batchZip.fileName} 并触发保存${
+                            batchFailedCount > 0 ? `（另有 ${batchFailedCount} 个失败）` : ''
+                          }；若浏览器未自动下载，请点击下方「重新保存 ZIP」`
+                        : batchCompletedCount > 0
+                          ? `已完成 ${batchCompletedCount} 个文件直通保存${
+                              batchFailedCount > 0 ? `（${batchFailedCount} 个失败）` : ''
+                            }；若个别文件被拦截，可点击对应行右侧「保存」`
+                          : '批量直通接收未完成，请重试'}
                 </span>
               </div>
             )}
@@ -848,6 +865,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                 <a
                   href={pickupItem.downloadUrl}
                   download={pickupItem.name}
+                  rel="noopener noreferrer"
                   onClick={onClosePickup}
                   className="hig-btn"
                   data-variant="primary"

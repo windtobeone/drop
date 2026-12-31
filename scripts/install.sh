@@ -64,16 +64,21 @@ case "${RAW_ARCH}" in
   *) die "不支持的 CPU 架构：${RAW_ARCH}（支持 amd64 / arm64）" ;;
 esac
 
-# Build download base URL (supports optional mirror prefix via GITHUB_PROXY)
-if [ "${VERSION}" = "latest" ]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
-else
-  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-fi
-if [ -n "${GITHUB_PROXY}" ]; then
-  PROXY_CLEAN="${GITHUB_PROXY%/}"
-  BASE_URL="${PROXY_CLEAN}/${BASE_URL}"
-fi
+# Build download base URL (supports optional mirror prefix via GITHUB_PROXY).
+# When DROP_VERSION=latest, try stable SemVer /releases/latest first; if no stable release exists yet, fall back to rolling 'edge'.
+make_base_url() {
+  ver="$1"
+  if [ "${ver}" = "latest" ]; then
+    u="https://github.com/${REPO}/releases/latest/download"
+  else
+    u="https://github.com/${REPO}/releases/download/${ver}"
+  fi
+  if [ -n "${GITHUB_PROXY}" ]; then
+    PROXY_CLEAN="${GITHUB_PROXY%/}"
+    u="${PROXY_CLEAN}/${u}"
+  fi
+  printf '%s' "${u}"
+}
 
 ASSET="drop-linux-${ARCH}"
 TMP_DIR="$(mktemp -d)"
@@ -91,9 +96,18 @@ download_file() {
   fi
 }
 
+BASE_URL="$(make_base_url "${VERSION}")"
 log "检测到系统：linux/${ARCH}，正在下载 ${ASSET} (${VERSION})..."
+if ! download_file "${BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS"; then
+  if [ "${VERSION}" = "latest" ]; then
+    log "尚未发布稳定 SemVer 版本，自动回退至滚动构建通道 (edge)..."
+    BASE_URL="$(make_base_url "edge")"
+    download_file "${BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS"
+  else
+    die "下载校验文件失败：${BASE_URL}/SHA256SUMS"
+  fi
+fi
 download_file "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}"
-download_file "${BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS"
 
 # Verify SHA256 checksum strictly
 EXPECTED_SHA="$(awk -v f="${ASSET}" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DIR}/SHA256SUMS")"
@@ -212,3 +226,4 @@ EOF
 else
   log "未检测到 systemd，二进制已安装至 ${BIN_PATH}，可直接执行：${BIN_PATH} -addr :${DROP_PORT}"
 fi
+
